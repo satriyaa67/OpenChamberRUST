@@ -13,6 +13,7 @@ use hyper::{Request, StatusCode, body::Incoming, server::conn::http1, service::s
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 
+type Served = Result<proxy::Reply, std::convert::Infallible>;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 struct Options {
@@ -48,19 +49,26 @@ pub struct App {
     pub modules: modules::Modules,
 }
 
-async fn handle(
-    app: Arc<App>,
-    req: Request<Incoming>,
-) -> Result<proxy::Reply, std::convert::Infallible> {
-    if let Some(place) = app.modules.accept(&req) {
+/// Not an `async fn`: that would start only when polled, and hyper does not poll it any more
+/// once the browser is gone.
+fn handle(app: Arc<App>, req: Request<Incoming>) -> impl Future<Output = Served> {
+    let work = match app.modules.accept(&req) {
         // A task of its own, so a change is finished even if the browser stops waiting.
-        let change = tokio::spawn(async move { app.modules.change(req, place, &app.proxy).await });
-        return Ok(finished(change).await);
+        Some(place) => Ok(tokio::spawn(async move {
+            app.modules.change(req, place, &app.proxy).await
+        })),
+        None => Err((app, req)),
+    };
+    async {
+        let (app, req) = match work {
+            Ok(change) => return Ok(finished(change).await),
+            Err(other) => other,
+        };
+        if let Some(reply) = app.modules.try_answer(&req, &app.proxy).await {
+            return Ok(reply);
+        }
+        Ok(app.proxy.forward(req).await)
     }
-    if let Some(reply) = app.modules.try_answer(&req, &app.proxy).await {
-        return Ok(reply);
-    }
-    Ok(app.proxy.forward(req).await)
 }
 
 async fn finished(change: tokio::task::JoinHandle<proxy::Reply>) -> proxy::Reply {
