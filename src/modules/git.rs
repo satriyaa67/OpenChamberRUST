@@ -259,12 +259,12 @@ async fn log<B>(env: &ShellEnv, req: &Request<B>) -> Option<Reply> {
     };
     let count = format!("--max-count={count}");
     let directory = directory(&params)?;
-    // With these the original server's log holds other text; no match exits with 1.
+    // With these the original server's log holds other text.
     let settings = r"^(i18n\..*encoding|log\.showsignature)$";
     let settings = ["config", "--name-only", "--get-regexp", settings];
     let (root, settings) = tokio::join!(root_of(env, directory), run(env, directory, &settings));
     let root = root?;
-    if settings?.0 != 1 {
+    if !matches!(settings?, (0 | 1, names) if names.is_empty()) {
         return None;
     }
     let all = params.get("all").is_some_and(|value| value == "true");
