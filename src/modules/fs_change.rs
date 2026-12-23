@@ -41,27 +41,29 @@ pub fn module_of(path: &str) -> Option<&'static str> {
     })
 }
 
-/// Saves of one file happen in the order they arrive, whichever server does them.
+/// Changes with the same key happen in the order they arrive, whichever server makes them.
 #[derive(Default)]
 pub struct Turns(Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>);
 
 impl Turns {
-    pub async fn wait(&self, req: &Request<Bytes>) -> Option<OwnedMutexGuard<()>> {
-        if module_of(req.uri().path()) != Some("fs-write") {
-            return None;
-        }
-        let body: Value = serde_json::from_slice(req.body()).ok()?;
+    pub async fn wait(&self, key: String) -> OwnedMutexGuard<()> {
         let turn = {
             let mut turns = self.0.lock().unwrap();
             // Only the map holds a turn that nobody waits for or uses.
             turns.retain(|_, turn| Arc::strong_count(turn) > 1);
-            turns
-                .entry(body["path"].as_str()?.to_owned())
-                .or_default()
-                .clone()
+            turns.entry(key).or_default().clone()
         };
-        Some(turn.lock_owned().await)
+        turn.lock_owned().await
     }
+}
+
+/// Saves of one file wait for each other.
+pub fn turn_of(req: &Request<Bytes>) -> Option<String> {
+    if module_of(req.uri().path()) != Some("fs-write") {
+        return None;
+    }
+    let body: Value = serde_json::from_slice(req.body()).ok()?;
+    Some(format!("file {}", body["path"].as_str()?))
 }
 
 pub async fn answer(req: &Request<Bytes>) -> Option<Reply> {
@@ -71,6 +73,16 @@ pub async fn answer(req: &Request<Bytes>) -> Option<Reply> {
         // It is unknown how far it came, so the original server must not start again.
         Err(error) => Some(failed(&io::Error::other(error))),
     }
+}
+
+pub fn is_json(content_type: &HeaderValue) -> bool {
+    ["application/json", "application/json; charset=utf-8"]
+        .iter()
+        .any(|json| {
+            content_type
+                .as_bytes()
+                .eq_ignore_ascii_case(json.as_bytes())
+        })
 }
 
 struct Change {
@@ -98,7 +110,7 @@ fn plan(req: &Request<Bytes>) -> Option<Change> {
     };
     let params = params(req, known)?;
     let project = project(req, &params)?;
-    let content_type = req.headers().get(header::CONTENT_TYPE)?.to_str().ok()?;
+    let content_type = req.headers().get(header::CONTENT_TYPE)?;
 
     if upload {
         return (content_type == "application/octet-stream").then_some(Change {
@@ -111,9 +123,7 @@ fn plan(req: &Request<Bytes>) -> Option<Change> {
         });
     }
 
-    if !["application/json", "application/json; charset=utf-8"]
-        .contains(&content_type.to_ascii_lowercase().as_str())
-    {
+    if !is_json(content_type) {
         return None;
     }
     let mut fields: Map<String, Value> = serde_json::from_slice(req.body()).ok()?;
@@ -336,7 +346,7 @@ fn failed(error: &io::Error) -> Reply {
     reply(StatusCode::INTERNAL_SERVER_ERROR, &body)
 }
 
-fn reply(status: StatusCode, body: &Value) -> Reply {
+pub fn reply(status: StatusCode, body: &Value) -> Reply {
     let body = body.to_string().into_bytes();
     let etag = body_etag(&body);
     let mut reply = Reply::new(full(body));

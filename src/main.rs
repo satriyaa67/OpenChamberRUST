@@ -64,15 +64,24 @@ async fn handle(
         let req = Request::from_parts(parts, body.to_bytes());
         // A task of its own, so a change is finished even if the browser stops waiting.
         let change = tokio::spawn(async move { app.modules.change(req, &app.proxy).await });
-        return Ok(change.await.unwrap_or_else(|error| {
-            eprintln!("a file change failed: {error}");
-            proxy::error_reply(StatusCode::INTERNAL_SERVER_ERROR, "The change failed")
-        }));
+        return Ok(finished(change).await);
+    }
+    if app.modules.must_wait(&req) {
+        let change =
+            tokio::spawn(async move { app.modules.forward_in_turn(req, &app.proxy).await });
+        return Ok(finished(change).await);
     }
     if let Some(reply) = app.modules.try_answer(&req, &app.proxy).await {
         return Ok(reply);
     }
     Ok(app.proxy.forward(req).await)
+}
+
+async fn finished(change: tokio::task::JoinHandle<proxy::Reply>) -> proxy::Reply {
+    change.await.unwrap_or_else(|error| {
+        eprintln!("a change failed: {error}");
+        proxy::error_reply(StatusCode::INTERNAL_SERVER_ERROR, "The change failed")
+    })
 }
 
 async fn shutdown_signal() {

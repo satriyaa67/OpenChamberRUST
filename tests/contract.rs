@@ -1646,6 +1646,201 @@ fn module_fs_upload() {
     );
 }
 
+#[test]
+fn module_git_stage() {
+    let gateway = Gateway::start("stage", &[]);
+    let project = gateway.home.join("proje ş");
+    let prepare = || {
+        reset(&project);
+        git(&project, &["init", "-q"]);
+        git(&project, &["config", "user.name", "Deneme"]);
+        git(&project, &["config", "user.email", "deneme@example.com"]);
+        git(&project, &["add", "-A"]);
+        git(&project, &["commit", "-q", "-m", "ilk"]);
+        let write = |name: &str, text: &str| std::fs::write(project.join(name), text).unwrap();
+        write("a.txt", "değişti\n");
+        write("ğ ü+&.txt", "değişti\n");
+        write("betik.sh", "hazır\n");
+        write("yeni.txt", "yeni\n");
+        write("*.txt", "yıldız\n");
+        write(":(top)x", "iki nokta\n");
+        write("hazır-yeni.txt", "x");
+        write(".gitignore", "gizli\n");
+        write("gizli", "x");
+        std::fs::create_dir(project.join("klasör")).unwrap();
+        write("klasör/z", "z");
+        std::fs::remove_file(project.join("bom.txt")).unwrap();
+        std::fs::remove_file(project.join("latin.txt")).unwrap();
+        std::fs::remove_file(project.join("link-broken")).unwrap();
+        git(&project, &["add", "betik.sh", "hazır-yeni.txt"]);
+        git(&project, &["rm", "-q", "--cached", "latin.txt"]);
+    };
+    let state = || {
+        let list = git(&project, &["ls-files", "--stage"]);
+        let status = git(
+            &project,
+            &["status", "--porcelain", "--untracked-files=all"],
+        );
+        format!(
+            "{list}\n{status}\n{}",
+            project.join(".git/index.lock").exists()
+        )
+    };
+    let check = |folder: &Path, route: &str, body: &str, native: bool| {
+        let target = format!("/api/git/{route}?directory={}", encode(folder));
+        let run = |port| {
+            prepare();
+            let answer = send(port, "POST", &target, &[JSON], body);
+            (answer, state())
+        };
+        let (original, expected) = run(gateway.upstream_port);
+        let (ours, found) = run(gateway.port);
+        let label = format!("{route} {body}");
+        assert_eq!(
+            original.status,
+            ours.status,
+            "{label}: {} / {}",
+            original.text(),
+            ours.text()
+        );
+        assert_eq!(original.text(), ours.text(), "{label}");
+        assert_eq!(
+            original.compared_headers(),
+            ours.compared_headers(),
+            "{label}"
+        );
+        assert_eq!(expected, found, "{label}");
+        assert_eq!(ours.is_native(), native, "{label}: {}", ours.text());
+        assert!(!native || ours.status == 200, "{label}: {}", ours.text());
+    };
+    for (route, native, body) in [
+        ("stage", true, r#"{"path":"a.txt"}"#),
+        (
+            "stage",
+            true,
+            r#"{"paths":["a.txt","ğ ü+&.txt","yeni.txt","a.txt"]}"#,
+        ),
+        ("stage", true, r#"{"path":"*.txt"}"#),
+        ("stage", true, r#"{"path":":(top)x"}"#),
+        ("stage", true, r#"{"path":"bom.txt"}"#),
+        ("stage", true, r#"{"path":"link-broken"}"#),
+        ("stage", true, r#"{"paths":["klasör/z","bom.txt"]}"#),
+        ("stage", true, r#"{"path":"betik.sh"}"#),
+        ("stage", false, r#"{"path":"klasör"}"#),
+        ("stage", false, r#"{"path":"klasör/"}"#),
+        ("stage", false, r#"{"path":"gizli"}"#),
+        ("stage", false, r#"{"path":"yok"}"#),
+        ("stage", false, r#"{"paths":["a.txt","yok"]}"#),
+        ("stage", false, r#"{"path":"../a.txt"}"#),
+        ("stage", false, r#"{"path":"link-folder/x"}"#),
+        ("stage", false, r#"{"paths":[]}"#),
+        ("stage", false, r#"{"paths":["a.txt",1]}"#),
+        ("stage", false, r#"{"path":"a.txt","fazla":1}"#),
+        ("unstage", true, r#"{"path":"betik.sh"}"#),
+        ("unstage", true, r#"{"path":"hazır-yeni.txt"}"#),
+        ("unstage", true, r#"{"path":"latin.txt"}"#),
+        (
+            "unstage",
+            true,
+            r#"{"paths":["betik.sh","hazır-yeni.txt","latin.txt","a.txt"]}"#,
+        ),
+        ("unstage", false, r#"{"path":"yeni.txt"}"#),
+        ("unstage", false, r#"{"path":"yok"}"#),
+    ] {
+        check(&project, route, body, native);
+    }
+    check(&project.join("dolu"), "stage", r#"{"path":"a.txt"}"#, false);
+
+    // Another program holds the index: refused, and nothing is left behind.
+    let target = format!("/api/git/stage?directory={}", encode(&project));
+    prepare();
+    std::fs::write(project.join(".git/index.lock"), "").unwrap();
+    let answer = send(
+        gateway.port,
+        "POST",
+        &target,
+        &[JSON],
+        r#"{"path":"a.txt"}"#,
+    );
+    assert_eq!((answer.status, answer.is_native()), (500, false));
+    std::fs::remove_file(project.join(".git/index.lock")).unwrap();
+
+    // A commit takes files out of the index for a while. Staging waits until it is done.
+    prepare();
+    let hook = project.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\ntouch .git/in-hook\nsleep 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::thread::scope(|scope| {
+        let (port, commit) = (gateway.port, target.replace("/stage", "/commit"));
+        scope.spawn(move || {
+            let body = r#"{"message":"bekleyen","files":["betik.sh"]}"#;
+            let answer = send(port, "POST", &commit, &[JSON], body);
+            assert_eq!(answer.status, 200, "{}", answer.text());
+        });
+        for _ in 0..200 {
+            if project.join(".git/in-hook").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(git(&project, &["log", "-1", "--format=%s"]).trim(), "ilk");
+        let answer = send(port, "POST", &target, &[JSON], r#"{"path":"a.txt"}"#);
+        assert_eq!((answer.status, answer.is_native()), (200, true));
+        assert_eq!(
+            git(&project, &["log", "-1", "--format=%s"]).trim(),
+            "bekleyen"
+        );
+    });
+    let staged = git(&project, &["diff", "--cached", "--name-only"]);
+    assert!(staged.contains("a.txt"), "{staged}");
+
+    // Staging while the original server commits other files loses neither.
+    prepare();
+    for n in 0..24 {
+        std::fs::write(project.join(format!("s{n}")), "x").unwrap();
+        std::fs::write(project.join(format!("c{n}")), "x").unwrap();
+    }
+    git(&project, &["add", "c0", "c1", "c2", "c3", "c4", "c5"]);
+    std::thread::scope(|scope| {
+        for n in 0..24 {
+            let (target, port) = (&target, gateway.port);
+            scope.spawn(move || {
+                let body = format!(r#"{{"path":"s{n}"}}"#);
+                let answer = send(port, "POST", target, &[JSON], &body);
+                assert_eq!(
+                    (answer.status, answer.is_native()),
+                    (200, true),
+                    "{}",
+                    answer.text()
+                );
+            });
+        }
+        let port = gateway.port;
+        let commit = target.replace("/stage", "/commit");
+        scope.spawn(move || {
+            for n in 0..6 {
+                let body = format!(r#"{{"message":"c{n}","files":["c{n}"]}}"#);
+                let answer = send(port, "POST", &commit, &[JSON], &body);
+                assert_eq!(answer.status, 200, "{}", answer.text());
+            }
+        });
+    });
+    let staged = git(&project, &["diff", "--cached", "--name-only"]);
+    let staged: Vec<&str> = staged.lines().collect();
+    for n in 0..24 {
+        assert!(
+            staged.contains(&format!("s{n}").as_str()),
+            "s{n} was lost: {staged:?}"
+        );
+    }
+    let log = git(&project, &["log", "--format=%s", "--name-only"]);
+    assert!(
+        (0..6).all(|n| log.contains(&format!("c{n}\n\nc{n}"))),
+        "{log}"
+    );
+}
+
 /// Every route that Rust answers, on data that exists, so only the sign-in can refuse it.
 /// A module that is switched off still has to refuse, but need not answer in Rust.
 #[test]
@@ -1792,6 +1987,42 @@ fn with_a_password() {
             (200, enabled),
             "{route}"
         );
+    }
+
+    reset(&project);
+    git(&project, &["init", "-q"]);
+    git(&project, &["add", "betik.sh"]);
+    git(&project, &["commit", "-qm", "ilk"]);
+    std::fs::write(project.join("betik.sh"), "yeni").unwrap();
+    git(&project, &["add", "betik.sh"]);
+    for (route, file) in [("stage", "a.txt"), ("unstage", "betik.sh")] {
+        let staged = || git(&project, &["ls-files", "--stage"]);
+        let target = format!("/api/git/{route}?directory={dir}");
+        let body = format!(r#"{{"path":"{file}"}}"#);
+        let before = staged();
+        for headers in [&[JSON][..], &[JSON, ("Cookie", &forged)]] {
+            let refused = send(gateway.port, "POST", &target, headers, &body);
+            assert_eq!(
+                (refused.status, refused.is_native()),
+                (401, false),
+                "{route}"
+            );
+            assert_eq!(staged(), before, "{route}");
+        }
+        let answer = send(
+            gateway.port,
+            "POST",
+            &target,
+            &[JSON, ("Cookie", cookie)],
+            &body,
+        );
+        let enabled = compat.contains("\"git-stage\"");
+        assert_eq!(
+            (answer.status, answer.is_native()),
+            (200, enabled),
+            "{route}"
+        );
+        assert_ne!(staged(), before, "{route}");
     }
 }
 

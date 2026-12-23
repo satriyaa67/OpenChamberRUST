@@ -6,6 +6,7 @@ mod fs_change;
 mod fs_read;
 mod git;
 mod git_refs;
+mod git_stage;
 mod search;
 mod ui_static;
 
@@ -18,10 +19,11 @@ use std::{
 use base64::Engine;
 use hyper::{
     Request, Response, StatusCode,
-    body::Bytes,
+    body::{Bytes, Incoming},
     header::{self, HeaderMap, HeaderName, HeaderValue},
 };
 use sha1::{Digest, Sha1};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::{
     Error, gate,
@@ -97,7 +99,7 @@ impl Modules {
         // The original server then adds headers for pages of other local servers.
         let is_on = |name| std::env::var_os(name).is_some_and(|value| value == "1");
         if is_on("OPENCHAMBER_ELECTRON_DEV") || is_on("OPENCHAMBER_ALLOW_DEV_ORIGINS") {
-            for name in ["fs-write", "fs-change", "fs-upload"] {
+            for name in ["fs-write", "fs-change", "fs-upload", "git-stage"] {
                 enabled.remove(name);
             }
         }
@@ -107,7 +109,7 @@ impl Modules {
         let env = Arc::new(ShellEnv::load().await);
         let git = git::Git::new(env.clone());
         if git.is_none() {
-            for name in ["git-read", "git-refs", "git-range"] {
+            for name in ["git-read", "git-refs", "git-range", "git-stage"] {
                 enabled.remove(name);
             }
         }
@@ -158,18 +160,46 @@ impl Modules {
 
     /// Whether the request is a change that may be made in Rust, so its body is worth reading.
     pub fn may_change<B>(&self, req: &Request<B>) -> bool {
-        fs_change::module_of(req.uri().path()).is_some_and(|name| self.enabled.contains(name))
-            && gate::is_plain_local_post(req)
+        let module = match req.uri().path() {
+            "/api/git/stage" | "/api/git/unstage" => Some("git-stage"),
+            path => fs_change::module_of(path),
+        };
+        module.is_some_and(|name| self.enabled.contains(name)) && gate::is_plain_local_post(req)
+    }
+
+    /// Whether the original server's change must not run at the same time as one made here.
+    pub fn must_wait<B>(&self, req: &Request<B>) -> bool {
+        self.enabled.contains("git-stage") && git_stage::changes_index(req.uri().path())
+    }
+
+    /// Forwards a request when it is its turn.
+    pub async fn forward_in_turn(&self, req: Request<Incoming>, proxy: &Proxy) -> Reply {
+        let _turn = self.repository_turn(&req).await;
+        proxy.forward(req).await
+    }
+
+    async fn repository_turn<B>(&self, req: &Request<B>) -> Option<OwnedMutexGuard<()>> {
+        let root = git_stage::repository(&self.env, req).await?;
+        Some(self.turns.wait(format!("repository {root}")).await)
     }
 
     /// Makes the change here or lets the original server make it, never both.
     pub async fn change(&self, req: Request<Bytes>, proxy: &Proxy) -> Reply {
-        let _turn = self.turns.wait(&req).await;
-        if gate::is_authorized(proxy, req.headers()).await
-            && let Some(mut reply) = fs_change::answer(&req).await
-        {
-            self.mark(&mut reply);
-            return reply;
+        let is_git = self.must_wait(&req);
+        let _turn = match fs_change::turn_of(&req) {
+            Some(key) => Some(self.turns.wait(key).await),
+            None if is_git => self.repository_turn(&req).await,
+            None => None,
+        };
+        if gate::is_authorized(proxy, req.headers()).await {
+            let reply = match &self.git {
+                Some(git) if is_git => git.change(&req).await,
+                _ => fs_change::answer(&req).await,
+            };
+            if let Some(mut reply) = reply {
+                self.mark(&mut reply);
+                return reply;
+            }
         }
         proxy.forward(req.map(full)).await
     }
