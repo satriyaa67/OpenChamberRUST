@@ -20,24 +20,14 @@ pub fn is_plain_local_get<B>(req: &Request<B>) -> bool {
 /// A POST with a small, complete body that no other website can have sent.
 pub fn is_plain_local_post<B>(req: &Request<B>) -> bool {
     let headers = req.headers();
-    let text = |name| match headers.get(name) {
-        Some(value) => value.to_str().ok(),
-        None => Some(""),
-    };
-    let (Some(host), Some(origin), Some(site), Some(length)) = (
-        text(header::HOST),
-        text(header::ORIGIN),
-        text(HeaderName::from_static("sec-fetch-site")),
-        text(header::CONTENT_LENGTH),
-    ) else {
-        return false;
-    };
+    let text = |name| headers.get(name).map(|value| value.to_str().unwrap_or("?"));
+    let host = text(header::HOST).unwrap_or_default();
     // Without a port the original server also adds headers for its own mobile app.
     let has_port = host
         .rsplit_once(':')
         .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
-    let own_page = origin.is_empty()
-        || (has_port && origin == format!("http://{}", host.to_ascii_lowercase()));
+    let own_page = text(header::ORIGIN)
+        .is_none_or(|origin| has_port && origin == format!("http://{}", host.to_ascii_lowercase()));
     let single = headers.iter().all(|(name, _)| {
         !matches!(
             name.as_str(),
@@ -46,13 +36,25 @@ pub fn is_plain_local_post<B>(req: &Request<B>) -> bool {
     });
     req.method() == Method::POST
         && own_page
-        && site != "cross-site"
+        && text(HeaderName::from_static("sec-fetch-site")) != Some("cross-site")
         && single
-        && length.parse::<u64>().is_ok_and(|length| length <= MAX_BODY)
+        && has_body_up_to(req, MAX_BODY)
+        && is_plain_local(req)
+}
+
+/// Whether a save can be read here to learn its file. The original server refuses larger ones.
+pub fn has_readable_body<B>(req: &Request<B>) -> bool {
+    has_body_up_to(req, 50 * 1024 * 1024)
+}
+
+fn has_body_up_to<B>(req: &Request<B>, most: u64) -> bool {
+    let headers = req.headers();
+    let length = headers.get(header::CONTENT_LENGTH);
+    let length = length.and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+    length.is_some_and(|length| length <= most)
         && !headers.contains_key(header::EXPECT)
         && !headers.contains_key(header::CONTENT_ENCODING)
         && !headers.contains_key(header::TRANSFER_ENCODING)
-        && is_plain_local(req)
 }
 
 /// No proxy in front, no relay, no client token.
@@ -65,7 +67,13 @@ fn is_plain_local<B>(req: &Request<B>) -> bool {
     ) else {
         return false;
     };
-    is_loopback_host(host)
+    // The original server refuses more than 16 KB.
+    let size: usize = headers
+        .iter()
+        .map(|(name, value)| name.as_str().len() + value.len() + 4)
+        .sum();
+    size < 12 * 1024
+        && is_loopback_host(host)
         && !headers.keys().any(|name| {
             let name = name.as_str();
             matches!(
@@ -159,6 +167,7 @@ mod tests {
             &[("origin", "http://localhost:3001")],
             &[("origin", "https://localhost:3000")],
             &[("origin", "null")],
+            &[("origin", "")],
             &[origin, origin],
             &[("sec-fetch-site", "cross-site")],
             &[origin, ("sec-fetch-site", "cross-site")],

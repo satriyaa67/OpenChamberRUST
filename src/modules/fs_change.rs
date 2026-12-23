@@ -57,15 +57,6 @@ impl Turns {
     }
 }
 
-/// Saves of one file wait for each other.
-pub fn turn_of(req: &Request<Bytes>) -> Option<String> {
-    if module_of(req.uri().path()) != Some("fs-write") {
-        return None;
-    }
-    let body: Value = serde_json::from_slice(req.body()).ok()?;
-    Some(format!("file {}", body["path"].as_str()?))
-}
-
 pub async fn answer(req: &Request<Bytes>) -> Option<Reply> {
     let change = plan(req)?;
     match tokio::task::spawn_blocking(move || change.run()).await {
@@ -195,7 +186,10 @@ impl Change {
                 rename(&target, &new)?;
                 return Some(done(&new));
             }
-            Kind::Delete => delete(&target),
+            Kind::Delete => {
+                delete(&target)?;
+                Ok(())
+            }
             Kind::Upload { overwrite, content } => {
                 if !is_real(parent) || (existing_file(&target)? && !overwrite) {
                     return None;
@@ -289,16 +283,18 @@ fn same_file(_: &fs::Metadata, _: &fs::Metadata) -> bool {
     false
 }
 
-/// Links are removed, not followed. A missing target counts as deleted.
-fn delete(target: &Path) -> io::Result<()> {
+/// Only what one step removes: a file, a link itself, an empty folder or nothing at all.
+/// The original server starts with the folder itself and keeps the content of one that is
+/// protected or a mounted disk, so it empties folders.
+fn delete(target: &Path) -> Option<()> {
     let result = match fs::symlink_metadata(target) {
-        Ok(meta) if meta.is_dir() => fs::remove_dir_all(target),
+        Ok(meta) if meta.is_dir() => fs::remove_dir(target),
         Ok(_) => fs::remove_file(target),
         Err(error) => Err(error),
     };
     match result {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        result => result,
+        Err(error) if error.kind() != ErrorKind::NotFound => None,
+        _ => Some(()),
     }
 }
 
@@ -338,11 +334,11 @@ fn done(path: &Path) -> Reply {
 
 fn failed(error: &io::Error) -> Reply {
     eprintln!("a file change stopped halfway: {error}");
-    if error.kind() == ErrorKind::PermissionDenied {
-        let body = json!({ "error": "Access denied", "reason": "os-permission" });
-        return reply(StatusCode::FORBIDDEN, &body);
-    }
-    let body = json!({ "error": error.to_string() });
+    let message = match error.kind() {
+        ErrorKind::StorageFull => "ENOSPC: no space left on device, write".into(),
+        _ => error.to_string(),
+    };
+    let body = json!({ "error": message });
     reply(StatusCode::INTERNAL_SERVER_ERROR, &body)
 }
 

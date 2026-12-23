@@ -7,6 +7,7 @@ mod fs_read;
 mod git;
 mod git_refs;
 mod git_stage;
+mod saves;
 mod search;
 mod ui_static;
 
@@ -17,9 +18,10 @@ use std::{
 };
 
 use base64::Engine;
+use http_body_util::BodyExt;
 use hyper::{
-    Request, Response, StatusCode,
-    body::{Bytes, Incoming},
+    Method, Request, Response, StatusCode,
+    body::Incoming,
     header::{self, HeaderMap, HeaderName, HeaderValue},
 };
 use sha1::{Digest, Sha1};
@@ -27,7 +29,7 @@ use tokio::sync::OwnedMutexGuard;
 
 use crate::{
     Error, gate,
-    proxy::{Proxy, Reply, empty, full},
+    proxy::{Proxy, Reply, empty, error_reply, full},
     shell_env::ShellEnv,
 };
 
@@ -44,6 +46,7 @@ pub struct Modules {
     env: Arc<ShellEnv>,
     git: Option<git::Git>,
     turns: fs_change::Turns,
+    saves: saves::Saves,
     common_headers: HeaderMap,
 }
 
@@ -119,6 +122,7 @@ impl Modules {
             env,
             git,
             turns: fs_change::Turns::default(),
+            saves: saves::Saves::default(),
             common_headers,
         })
     }
@@ -159,7 +163,7 @@ impl Modules {
     }
 
     /// Whether the request is a change that may be made in Rust, so its body is worth reading.
-    pub fn may_change<B>(&self, req: &Request<B>) -> bool {
+    fn may_change<B>(&self, req: &Request<B>) -> bool {
         let module = match req.uri().path() {
             "/api/git/stage" | "/api/git/unstage" => Some("git-stage"),
             path => fs_change::module_of(path),
@@ -167,15 +171,21 @@ impl Modules {
         module.is_some_and(|name| self.enabled.contains(name)) && gate::is_plain_local_post(req)
     }
 
-    /// Whether the original server's change must not run at the same time as one made here.
-    pub fn must_wait<B>(&self, req: &Request<B>) -> bool {
+    fn changes_index<B>(&self, req: &Request<B>) -> bool {
         self.enabled.contains("git-stage") && git_stage::changes_index(req.uri().path())
     }
 
-    /// Forwards a request when it is its turn.
-    pub async fn forward_in_turn(&self, req: Request<Incoming>, proxy: &Proxy) -> Reply {
-        let _turn = self.repository_turn(&req).await;
-        proxy.forward(req).await
+    /// Takes a change that is made here, or must not run at the same time as one made here.
+    /// Call it at once: it gives a save its place in the order.
+    pub fn accept<B>(&self, req: &Request<B>) -> Option<Option<saves::Place>> {
+        if req.method() != Method::POST {
+            return None;
+        }
+        let path = req.uri().path();
+        if self.enabled.contains("fs-write") && fs_change::module_of(path) == Some("fs-write") {
+            return Some(Some(self.saves.enter()));
+        }
+        (self.may_change(req) || self.changes_index(req)).then_some(None)
     }
 
     async fn repository_turn<B>(&self, req: &Request<B>) -> Option<OwnedMutexGuard<()>> {
@@ -184,14 +194,39 @@ impl Modules {
     }
 
     /// Makes the change here or lets the original server make it, never both.
-    pub async fn change(&self, req: Request<Bytes>, proxy: &Proxy) -> Reply {
-        let is_git = self.must_wait(&req);
-        let _turn = match fs_change::turn_of(&req) {
-            Some(key) => Some(self.turns.wait(key).await),
-            None if is_git => self.repository_turn(&req).await,
-            None => None,
+    pub async fn change(
+        &self,
+        req: Request<Incoming>,
+        place: Option<saves::Place>,
+        proxy: &Proxy,
+    ) -> Reply {
+        let here = self.may_change(&req);
+        if !here && !(place.is_some() && gate::has_readable_body(&req)) {
+            if let Some(place) = &place {
+                place.wait(saves::File::Any).await;
+            }
+            let _turn = match self.changes_index(&req) {
+                true => self.repository_turn(&req).await,
+                false => None,
+            };
+            return proxy.forward(req).await;
+        }
+
+        let (parts, body) = req.into_parts();
+        let Ok(body) = body.collect().await else {
+            return error_reply(StatusCode::BAD_REQUEST, "Incomplete body");
         };
-        if gate::is_authorized(proxy, req.headers()).await {
+        let req = Request::from_parts(parts, body.to_bytes());
+        let is_first = match &place {
+            Some(place) => place.wait(saves::File::named_in(req.body())).await,
+            None => true,
+        };
+        let is_git = self.changes_index(&req);
+        let _turn = match is_git {
+            true => self.repository_turn(&req).await,
+            false => None,
+        };
+        if here && is_first && gate::is_authorized(proxy, req.headers()).await {
             let reply = match &self.git {
                 Some(git) if is_git => git.change(&req).await,
                 _ => fs_change::answer(&req).await,

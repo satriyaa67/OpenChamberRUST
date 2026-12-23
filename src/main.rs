@@ -9,7 +9,6 @@ mod upstream;
 
 use std::{net::SocketAddr, sync::Arc};
 
-use http_body_util::BodyExt;
 use hyper::{Request, StatusCode, body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
@@ -53,22 +52,9 @@ async fn handle(
     app: Arc<App>,
     req: Request<Incoming>,
 ) -> Result<proxy::Reply, std::convert::Infallible> {
-    if app.modules.may_change(&req) {
-        let (parts, body) = req.into_parts();
-        let Ok(body) = body.collect().await else {
-            return Ok(proxy::error_reply(
-                StatusCode::BAD_REQUEST,
-                "Incomplete body",
-            ));
-        };
-        let req = Request::from_parts(parts, body.to_bytes());
+    if let Some(place) = app.modules.accept(&req) {
         // A task of its own, so a change is finished even if the browser stops waiting.
-        let change = tokio::spawn(async move { app.modules.change(req, &app.proxy).await });
-        return Ok(finished(change).await);
-    }
-    if app.modules.must_wait(&req) {
-        let change =
-            tokio::spawn(async move { app.modules.forward_in_turn(req, &app.proxy).await });
+        let change = tokio::spawn(async move { app.modules.change(req, place, &app.proxy).await });
         return Ok(finished(change).await);
     }
     if let Some(reply) = app.modules.try_answer(&req, &app.proxy).await {
@@ -151,6 +137,8 @@ async fn main() -> Result<(), Error> {
                 // Connection errors here are clients going away; there is nobody to answer.
                 let _ = http1::Builder::new()
                     .timer(TokioTimer::new())
+                    // The original server accepts more than the usual 100.
+                    .max_headers(1000)
                     .serve_connection(TokioIo::new(stream), service)
                     .with_upgrades()
                     .await;

@@ -1085,7 +1085,11 @@ fn reset(project: &Path) {
     ] {
         std::os::unix::fs::symlink(target, project.join(name)).unwrap();
     }
-    std::os::unix::fs::symlink(std::env::temp_dir(), project.join("link-out")).unwrap();
+    // A folder of its own, so that nothing left from another run can hide an escape.
+    let outside = project.with_file_name("dışarı");
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(outside, project.join("link-out")).unwrap();
 }
 
 /// Names, kinds, modes, contents, link targets, link counts and whether files were touched.
@@ -1146,10 +1150,15 @@ fn change(
             .map(|(name, value)| (*name, value.as_str()))
             .collect();
         let answer = send(port, "POST", target, &headers, body);
-        (answer, disk(project))
+        (
+            answer,
+            disk(project),
+            disk(&project.with_file_name("dışarı")),
+        )
     };
-    let (original, expected) = run(gateway.upstream_port);
-    let (ours, found) = run(gateway.port);
+    let (original, expected, _) = run(gateway.upstream_port);
+    let (ours, found, outside) = run(gateway.port);
+    assert_eq!(outside, Vec::<String>::new(), "{target} {body}");
     let label = format!("{target} {}", body.chars().take(200).collect::<String>());
     assert_eq!(
         original.status,
@@ -1309,6 +1318,11 @@ fn module_fs_write() {
             ("Sec-Fetch-Site", "cross-site"),
         ],
         [("Origin", "null"), ("Sec-Fetch-Site", "same-origin")],
+        [("Origin", ""), ("Sec-Fetch-Site", "same-site")],
+        [
+            ("Origin", "http://evil.example"),
+            ("Connection", "close, origin"),
+        ],
         [("Origin", "http://localhost:1"), ("X-A", "b")],
         [("Sec-Fetch-Site", "cross-site"), ("X-A", "b")],
     ] {
@@ -1482,7 +1496,10 @@ fn module_fs_change() {
         ),
         ("delete", true, 200, r#"{"path":"@/a.txt"}"#),
         ("delete", true, 200, r#"{"path":"@/salt-okunur.txt"}"#),
-        ("delete", true, 200, r#"{"path":"@/dolu"}"#),
+        ("delete", false, 200, r#"{"path":"@/dolu"}"#),
+        ("delete", false, 200, r#"{"path":"@/dolu/iç/"}"#),
+        ("delete", true, 200, r#"{"path":"@/dolu/iç/boş"}"#),
+        ("delete", true, 200, r#"{"path":"@/dış/"}"#),
         ("delete", true, 200, r#"{"path":"@/link-file"}"#),
         ("delete", true, 200, r#"{"path":"@/link-folder"}"#),
         ("delete", true, 200, r#"{"path":"@/link-out"}"#),
@@ -1504,44 +1521,156 @@ fn module_fs_change() {
         assert_eq!(found, status, "{route} {fields}");
     }
 
-    // A folder that cannot be emptied: the same refusal, and Rust reports it itself.
+    // Protected folders keep their content, and so does the folder that holds them.
     let target = format!("/api/fs/delete?directory={}", encode(&project));
-    let body = format!(r#"{{"path":{:?}}}"#, project.join("dolu"));
-    let close = || {
-        let closed = project.join("dolu/iç");
-        std::fs::set_permissions(closed, PermissionsExt::from_mode(0o500)).unwrap();
-        std::fs::remove_file(project.join("dolu/x")).unwrap();
+    let mode = |name: &str, mode: u32| {
+        std::fs::set_permissions(project.join(name), PermissionsExt::from_mode(mode)).unwrap()
     };
-    let answer = change(&gateway, &project, &target, &[JSON], &body, &close);
-    assert_eq!(
-        (answer.status, answer.is_native()),
-        (403, true),
-        "{}",
-        answer.text()
-    );
-
-    // A browser that stops waiting does not stop the change halfway.
-    reset(&project);
-    let large = project.join("dolu");
-    for n in 0..3000 {
-        std::fs::write(large.join(format!("dosya-{n}")), "").unwrap();
+    for (closed, name) in [
+        ("dolu", "dolu/iç"),
+        ("dolu", "dolu/x"),
+        ("dolu", "dolu"),
+        ("dolu/iç", "dolu"),
+        ("dolu/iç", "dolu/iç/boş"),
+        ("dolu/iç/boş", "dolu/iç/boş"),
+    ] {
+        for bits in [0o555, 0o000] {
+            let body = format!(r#"{{"path":{:?}}}"#, project.join(name));
+            change(&gateway, &project, &target, &[JSON], &body, &|| {
+                mode(closed, bits)
+            });
+        }
     }
-    let mut stream = TcpStream::connect(("127.0.0.1", gateway.port)).unwrap();
+    let body = format!(r#"{{"path":{:?}}}"#, project.join("dolu/iç"));
+    let answer = change(&gateway, &project, &target, &[JSON], &body, &|| {
+        mode("dolu", 0o555)
+    });
+    assert_eq!(answer.status, 403);
+    assert!(project.join("dolu/iç/y").exists());
+
+    // Other methods, and a project folder reached through a link, are not for Rust.
+    gateway.forwarded("GET", &target, &[JSON], "");
+    let alias = gateway.home.join("takma");
+    std::os::unix::fs::symlink(&project, &alias).unwrap();
+    let target = format!("/api/fs/delete?directory={}", encode(&alias));
+    let body = format!(r#"{{"path":{:?}}}"#, alias.join("a.txt"));
+    let answer = change(&gateway, &project, &target, &[JSON], &body, &|| {});
+    assert_eq!((answer.status, answer.is_native()), (200, false));
+}
+
+/// Starts a request without waiting for its answer.
+fn start(port: u16, target: &str, extra: &str, body: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let head = format!(
-        "POST {target} HTTP/1.1\r\nHost: localhost:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-        gateway.port,
+        "POST {target} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\
+         Content-Type: application/json\r\n{extra}Content-Length: {}\r\n\r\n",
         body.len()
     );
-    stream.write_all((head + &body).as_bytes()).unwrap();
-    std::thread::sleep(Duration::from_millis(30));
-    drop(stream);
-    for _ in 0..100 {
-        if !large.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+    stream.write_all((head + body).as_bytes()).unwrap();
+    stream
+}
+
+/// Sends a body that has no length of its own.
+fn send_raw_body(port: u16, target: &str, headers: &[(&str, &str)], body: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut head =
+        format!("POST {target} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        head += &format!("{name}: {value}\r\n");
     }
-    assert!(!large.exists());
+    stream.write_all((head + "\r\n" + body).as_bytes()).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    reply
+}
+
+#[test]
+fn module_fs_write_keeps_the_order() {
+    let gateway = Gateway::start("order", &[]);
+    let project = gateway.home.join("proje ş");
+    reset(&project);
+    let target = format!("/api/fs/write?directory={}", encode(&project));
+    let file = project.join("a.txt");
+    let body = |text: &str, rest: &str| format!(r#"{{"path":{file:?},"content":"{text}"{rest}}}"#);
+    let large = "A".repeat(4_000_000);
+    let huge = "A".repeat(17_000_000);
+    let last = "B".repeat(3_000);
+    // Large first saves by Rust, by the original and beyond Rust's limit; then a small one.
+    for (text, rest, extra, rounds) in [
+        (&large, "", "", 12),
+        (&large, r#","fazla":1"#, "", 6),
+        (&large, "", "X-Forwarded-For: 1.2.3.4\r\n", 6),
+        (&huge, "", "", 3),
+    ] {
+        for round in 0..rounds {
+            let mut first = start(gateway.port, &target, extra, &body(text, rest));
+            let answer = send(gateway.port, "POST", &target, &[JSON], &body(&last, ""));
+            assert_eq!(answer.status, 200, "{}", answer.text());
+            let mut reply = String::new();
+            first.read_to_string(&mut reply).unwrap();
+            assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+            let found = std::fs::read_to_string(&file).unwrap();
+            assert!(
+                found == last,
+                "round {round} {rest}{extra}: {} bytes",
+                found.len()
+            );
+        }
+    }
+
+    // The later save is one that Rust leaves to the original without reading it.
+    for round in 0..12 {
+        let mut first = start(gateway.port, &target, "", &body(&large, ""));
+        let headers = [
+            JSON,
+            ("X-Forwarded-For", "1.2.3.4"),
+            ("Transfer-Encoding", "chunked"),
+        ];
+        let text = body(&last, "");
+        let chunked = format!("{:x}\r\n{text}\r\n0\r\n\r\n", text.len());
+        let answer = send_raw_body(gateway.port, &target, &headers, &chunked);
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        first.read_to_string(&mut String::new()).unwrap();
+        let found = std::fs::read_to_string(&file).unwrap();
+        assert!(found == last, "round {round}: {} bytes", found.len());
+    }
+
+    // A browser that stops waiting does not lose its save.
+    for round in 0..20 {
+        let stream = start(
+            gateway.port,
+            &target,
+            "",
+            &body(&format!("tur {round}"), ""),
+        );
+        std::thread::sleep(Duration::from_millis(3));
+        drop(stream);
+        let saved = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            std::fs::read_to_string(&file).unwrap() == format!("tur {round}")
+        });
+        assert!(saved, "round {round}");
+    }
+}
+
+#[test]
+fn settings_leave_changes_to_the_original() {
+    let env = [
+        ("OPENCHAMBER_ALLOW_DEV_ORIGINS", "1"),
+        ("OPENCHAMBER_FS_UPLOAD_MAX_BYTES", "4"),
+    ];
+    for (index, setting) in env.iter().enumerate() {
+        let gateway = Gateway::start(&format!("setting-{index}"), &[*setting]);
+        let project = gateway.home.join("proje");
+        let dir = encode(&project);
+        let path = encode(&project.join("yeni"));
+        let target = format!("/api/fs/upload?path={path}&directory={dir}");
+        let answer = change(&gateway, &project, &target, &[BYTES], "12345", &|| {});
+        assert_eq!(
+            (answer.status, answer.is_native()),
+            ([200, 413][index], false)
+        );
+    }
 }
 
 #[test]
@@ -1958,7 +2087,7 @@ fn with_a_password() {
         (
             "fs-change",
             "delete",
-            format!(r#"{{"path":"{}"}}"#, at("dolu")),
+            format!(r#"{{"path":"{}"}}"#, at("a.txt")),
         ),
         ("fs-upload", "upload", "x".into()),
     ] {
