@@ -23,7 +23,21 @@ the version in `compat.json`, everything is forwarded.
 
 ## Run
 
-Needs Rust and Node 24.14 or newer.
+Needs Node 24.14 or newer with npm. Packages for macOS and Linux are on the
+[releases page](https://github.com/satriyaa67/OpenChamberRUST/releases/latest). Pick `macos-arm64`,
+`macos-x64`, `linux-arm64` or `linux-x64`:
+
+```sh
+curl -fsSL https://github.com/satriyaa67/OpenChamberRUST/releases/latest/download/openchamber-rust-macos-arm64.tar.gz | tar xz
+cd openchamber-rust
+scripts/fetch-upstream.sh
+./openchamber-rust --port 3000
+```
+
+Then open http://localhost:3000. The macOS files are not signed by a registered developer, so
+macOS may block a package downloaded with a browser; the command above avoids that.
+
+From source, with Rust installed:
 
 ```sh
 scripts/fetch-upstream.sh
