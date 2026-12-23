@@ -1,0 +1,282 @@
+//! Routes answered in Rust. Every handler returns `None` when the request is not a
+//! plain success, and the original server then produces the answer, errors included.
+
+mod fs;
+mod git;
+mod search;
+mod ui_static;
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+};
+
+use base64::Engine;
+use hyper::{
+    Request, Response, StatusCode,
+    header::{self, HeaderMap, HeaderName, HeaderValue},
+};
+use sha1::{Digest, Sha1};
+
+use crate::{
+    Error, gate,
+    proxy::{Proxy, Reply, empty, full},
+};
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Compat {
+    upstream_version: String,
+    modules: HashSet<String>,
+}
+
+pub struct Modules {
+    enabled: HashSet<String>,
+    ui: ui_static::UiStatic,
+    git: Option<git::Git>,
+    common_headers: HeaderMap,
+}
+
+const COMMON_HEADERS: [&str; 4] = [
+    "x-robots-tag",
+    "x-content-type-options",
+    "referrer-policy",
+    "content-security-policy",
+];
+
+impl Modules {
+    pub async fn load(package_dir: &Path, proxy: &Proxy) -> Result<Self, Error> {
+        let compat: Compat = serde_json::from_str(include_str!("../compat.json"))?;
+        let package: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(package_dir.join("package.json")).await?)?;
+        let version = package["version"].as_str().unwrap_or("unknown");
+
+        // The routes were compared with one release. On any other, forward everything.
+        let mut enabled = compat.modules;
+        if version != compat.upstream_version {
+            println!(
+                "original server is {version}, routes were verified with {}: forwarding everything",
+                compat.upstream_version
+            );
+            enabled.clear();
+        }
+        if let Ok(disabled) = std::env::var("OPENCHAMBER_RUST_DISABLE") {
+            for name in disabled.split(',') {
+                if name.trim() == "all" {
+                    enabled.clear()
+                } else {
+                    enabled.remove(name.trim());
+                }
+            }
+        }
+
+        // These depend on the original server's settings, so take them from its answer.
+        let page = proxy.get("/", None).await?;
+        let mut common_headers = HeaderMap::new();
+        for name in COMMON_HEADERS {
+            if let Some(value) = page.headers().get(name) {
+                common_headers.insert(HeaderName::from_static(name), value.clone());
+            }
+        }
+        // A custom or absent UI folder is the original server's business.
+        let dist = package_dir.join("dist");
+        if std::env::var_os("OPENCHAMBER_DIST_DIR").is_some()
+            || !page.status().is_success()
+            || !dist.is_dir()
+        {
+            enabled.remove("ui-static");
+        }
+        let git = git::Git::new();
+        if git.is_none() {
+            enabled.remove("git-read");
+        }
+        Ok(Self {
+            enabled,
+            ui: ui_static::UiStatic::new(dist),
+            git,
+            common_headers,
+        })
+    }
+
+    pub fn describe(&self) -> String {
+        if self.enabled.is_empty() {
+            return "nothing".into();
+        }
+        let mut names: Vec<&str> = self.enabled.iter().map(String::as_str).collect();
+        names.sort_unstable();
+        names.join(", ")
+    }
+
+    pub async fn try_answer<B>(&self, req: &Request<B>, proxy: &Proxy) -> Option<Reply> {
+        if self.enabled.is_empty() || !gate::is_plain_local_get(req) {
+            return None;
+        }
+        let path = req.uri().path();
+        let on = |name: &str| self.enabled.contains(name);
+        let mut reply = match path {
+            "/api/fs/list" if on("fs-list") => {
+                let (open, reply) =
+                    tokio::join!(gate::is_authorized(proxy, req.headers()), fs::list(req));
+                reply.filter(|_| open)?
+            }
+            "/api/fs/directory-stat" if on("fs-directory-stat") => {
+                let (open, reply) = tokio::join!(
+                    gate::is_authorized(proxy, req.headers()),
+                    fs::directory_stat(req)
+                );
+                reply.filter(|_| open)?
+            }
+            "/api/fs/search" if on("fs-search") => {
+                if !gate::is_authorized(proxy, req.headers()).await {
+                    return None;
+                }
+                search::search(req).await?
+            }
+            _ if path.starts_with("/api/git/") && on("git-read") => {
+                if !git::is_ported(path) || !gate::is_authorized(proxy, req.headers()).await {
+                    return None;
+                }
+                self.git.as_ref()?.answer(req).await?
+            }
+            _ if on("ui-static") => self.ui.answer(req).await?,
+            _ => return None,
+        };
+        for (name, value) in &self.common_headers {
+            reply.headers_mut().insert(name.clone(), value.clone());
+        }
+        reply
+            .headers_mut()
+            .insert("x-openchamber-rust", HeaderValue::from_static("rust"));
+        Some(reply)
+    }
+}
+
+/// Folders of remote machines and isolated spaces are written as paths below these
+/// roots and belong to another computer or container.
+const REMOTE_ROOTS: [&str; 2] = ["/spaces", "/nodes"];
+
+/// An absolute path that needs no normalization. `..`, `~`, doubled slashes, surrounding
+/// spaces and Windows paths are left to the original server.
+fn plain_path(value: &str) -> Option<&str> {
+    let path = if value.len() > 1 {
+        value.strip_suffix('/').unwrap_or(value)
+    } else {
+        value
+    };
+    let plain = path == "/"
+        || (path.starts_with('/')
+            && path[1..]
+                .split('/')
+                .all(|part| !part.is_empty() && part != "." && part != ".."));
+    let remote = REMOTE_ROOTS.iter().any(|root| {
+        path.strip_prefix(root)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    });
+    let clean = path.trim() == path && !path.contains(['\0', '\\']);
+    (plain && clean && !remote).then_some(path)
+}
+
+type Params = BTreeMap<String, String>;
+
+/// The query, if every parameter is known, appears once and is valid text.
+fn params<B>(req: &Request<B>, known: &[&str]) -> Option<Params> {
+    // The header names the active project and can route the request to another machine.
+    for value in req.headers().get_all("x-opencode-directory") {
+        let value = value.to_str().ok()?.replace('+', "%2B");
+        let decoded = form_urlencoded::parse(format!("v={value}").as_bytes())
+            .next()?
+            .1
+            .into_owned();
+        plain_path(&decoded)?;
+    }
+    let mut params = Params::new();
+    for (name, value) in form_urlencoded::parse(req.uri().query()?.as_bytes()) {
+        if !known.contains(&name.as_ref()) || value.contains('\u{fffd}') {
+            return None;
+        }
+        if params
+            .insert(name.into_owned(), value.into_owned())
+            .is_some()
+        {
+            return None;
+        }
+    }
+    Some(params)
+}
+
+/// Express' weak validator: hex length and the first 27 characters of the SHA-1.
+fn body_etag(body: &[u8]) -> String {
+    let hash = base64::engine::general_purpose::STANDARD.encode(Sha1::digest(body));
+    format!("W/\"{:x}-{}\"", body.len(), &hash[..27])
+}
+
+/// `None` when only the original server can judge the request's cache conditions.
+fn reply_with<B>(
+    req: &Request<B>,
+    content_type: &'static str,
+    etag: &str,
+    body: Vec<u8>,
+) -> Option<Reply> {
+    let headers = req.headers();
+    if headers.contains_key(header::IF_MODIFIED_SINCE)
+        && !headers.contains_key(header::IF_NONE_MATCH)
+    {
+        return None;
+    }
+    let no_cache = headers
+        .get(header::CACHE_CONTROL)
+        .is_some_and(|value| value.as_bytes().windows(8).any(|part| part == b"no-cache"));
+    let unchanged = !no_cache
+        && headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|tag| tag.trim().trim_start_matches("W/") == etag.trim_start_matches("W/"))
+            });
+    let mut reply = Response::new(if unchanged { empty() } else { full(body) });
+    if unchanged {
+        *reply.status_mut() = StatusCode::NOT_MODIFIED;
+    } else {
+        reply
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    }
+    reply.headers_mut().insert(header::ETAG, etag.parse().ok()?);
+    Some(reply)
+}
+
+fn json<B>(req: &Request<B>, value: &impl serde::Serialize) -> Option<Reply> {
+    let body = serde_json::to_vec(value).ok()?;
+    let etag = body_etag(&body);
+    reply_with(req, "application/json; charset=utf-8", &etag, body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain_path;
+
+    #[test]
+    fn accepts_only_paths_that_mean_themselves() {
+        assert_eq!(plain_path("/"), Some("/"));
+        assert_eq!(plain_path("/a/b/"), Some("/a/b"));
+        assert_eq!(plain_path("/a/ş b"), Some("/a/ş b"));
+        for path in [
+            "",
+            "a",
+            "~/a",
+            "/a/../b",
+            "/a//b",
+            "/a/./b",
+            "/a ",
+            "/a//",
+            "C:\\a",
+            "/spaces/x/p",
+            "/nodes/x",
+            "/a\\b",
+        ] {
+            assert_eq!(plain_path(path), None, "{path}");
+        }
+    }
+}

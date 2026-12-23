@@ -1,0 +1,10 @@
+{
+  "upstreamVersion": "2.11.2",
+  "modules": [
+    "ui-static",
+    "fs-list",
+    "fs-directory-stat",
+    "fs-search",
+    "git-read"
+  ]
+}

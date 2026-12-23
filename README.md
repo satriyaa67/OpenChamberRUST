@@ -1,0 +1,45 @@
+# OpenChamberRUST
+
+A Rust front server for [OpenChamber](https://github.com/openchamber/openchamber). Unofficial:
+not affiliated with or endorsed by the OpenChamber project or the Rust Foundation.
+
+The interface and most of the server are the original, unmodified OpenChamber package,
+downloaded at setup and not stored here. This repository holds only the Rust part. It answers
+the routes ported so far and forwards the rest, including WebSockets and event streams.
+
+| Answered in Rust | Routes |
+|---|---|
+| `ui-static` | `/` and `/assets/*` |
+| `fs-list`, `fs-directory-stat` | `GET /api/fs/list`, `GET /api/fs/directory-stat` |
+| `fs-search` | `GET /api/fs/search` |
+| `git-read` | `GET /api/git/` `log`, `commit-files`, `commit-diff`, `commit-file-diff`, `toplevel`, `primary-root` |
+
+This covers local requests from a browser, with or without a UI password. The original server
+still decides on every request whether the browser is signed in. Paired devices and tunnels are
+forwarded. Git status stays with the original server because it also updates state kept there.
+
+Errors and unusual requests always go to the original server. If the installed original is not
+the version in `compat.json`, everything is forwarded.
+
+## Run
+
+Needs Rust and Node 24.14 or newer.
+
+```sh
+scripts/fetch-upstream.sh
+cargo run --release -- --port 3000
+```
+
+It listens on 127.0.0.1 only. `OPENCHAMBER_RUST_DISABLE=fs-list` (or `all`) turns routes off.
+
+## Test
+
+`cargo test` sends the same requests to the original server and through the gateway and
+requires equal answers. It uses a temporary home folder.
+
+## Following the original
+
+`scripts/update-upstream.sh` installs the newest original release and compares every module with
+it. Modules that no longer match are left out of `compat.json` and their routes are forwarded.
+If forwarding or sign-in breaks, it changes nothing and fails. `.github/workflows/follow-upstream.yml`
+does this every 30 minutes and publishes a release when it succeeds.

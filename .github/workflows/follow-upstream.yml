@@ -1,0 +1,115 @@
+# Looks for a new original release, compares the ported routes with it and publishes.
+# No code is written here: the only change is the version and module list in compat.json.
+name: Follow upstream
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: follow-upstream
+
+jobs:
+  look:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      version: ${{ steps.look.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(npm view @openchamber/web@latest version)
+          current=$(jq -r .upstreamVersion compat.json)
+          failed=$(gh issue list --state open --search "in:title \"OpenChamber $latest\"" --json title --jq length)
+          if [ "$latest" != "$current" ] && [ "$failed" = 0 ]; then
+            echo "version=$latest" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Runs the original server's code, so it gets no write access.
+  verify:
+    needs: look
+    if: needs.look.outputs.version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: scripts/update-upstream.sh "$VERSION"
+        env:
+          VERSION: ${{ needs.look.outputs.version }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: compat
+          path: compat.json
+
+  commit:
+    needs: [look, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.look.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: compat
+          path: new
+      - name: Accept only a version and known modules
+        run: |
+          jq -e --arg version "$VERSION" '
+            keys == ["modules", "upstreamVersion"] and .upstreamVersion == $version
+            and (.modules | all(IN("ui-static", "fs-list", "fs-directory-stat", "fs-search", "git-read")))
+          ' new/compat.json
+          jq -r --slurpfile new new/compat.json '.modules - $new[0].modules | join(", ")' compat.json > dropped
+          cp new/compat.json compat.json
+      - name: Push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Follow OpenChamber $VERSION" compat.json
+          git push
+      - name: Report modules that no longer match
+        run: |
+          if [ -s dropped ] && [ -n "$(cat dropped)" ]; then
+            gh issue create --title "Update ported modules: $(cat dropped)" \
+              --body "They no longer match the original after release $VERSION, so the original server answers these routes for now."
+          fi
+
+  release:
+    needs: commit
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+
+  report-failure:
+    needs: [look, verify, commit]
+    if: failure() && needs.look.outputs.version
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      # The open issue also keeps the schedule from retrying every half hour.
+      - run: |
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "OpenChamber $VERSION could not be followed" \
+            --body "Users stay on the last working version. Close this issue to try again. Log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.look.outputs.version }}
