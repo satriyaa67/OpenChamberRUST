@@ -9,9 +9,11 @@ use std::{
 use hyper::{Request, header::HeaderValue};
 use serde_json::{Value, json};
 
-use super::{Params, body_etag, json, params, plain_path, reply_with};
+use super::{Params, body_etag, is_real, json, params, plain_path, reply_with};
 use crate::proxy::Reply;
 
+/// The whole file is held in memory. The original server refuses files over 512 MB.
+const MAX_SIZE: u64 = 64 * 1024 * 1024;
 const KNOWN: [&str; 4] = ["path", "directory", "optional", "allowOutsideWorkspace"];
 
 /// The project folder the request names. The header goes before the query.
@@ -21,10 +23,14 @@ fn project<B>(req: &Request<B>, params: &Params) -> Option<PathBuf> {
         (Some(_), Some(_)) => return None,
         (Some(value), None) if !value.is_empty() => {
             let value = value.to_str().ok()?;
-            let encoded = match req.headers().get("x-opencode-directory-encoding") {
-                Some(encoding) => encoding == "uri",
-                None => false,
-            };
+            let mut encodings = req
+                .headers()
+                .get_all("x-opencode-directory-encoding")
+                .iter();
+            let encoded = encodings.next().is_some_and(|encoding| encoding == "uri");
+            if encodings.next().is_some() {
+                return None;
+            }
             if encoded {
                 percent_decode(value)?
             } else {
@@ -59,10 +65,8 @@ fn find(params: &Params, project: Option<PathBuf>) -> Option<PathBuf> {
         .get("allowOutsideWorkspace")
         .is_none_or(|value| value != "true")
     {
-        // Both spellings of the folder count: as requested and with links resolved.
         let project = project?;
-        let real = std::fs::canonicalize(&project).ok()?;
-        if !real.is_dir() || !(requested.starts_with(&real) || requested.starts_with(&project)) {
+        if !is_real(&project) || !project.is_dir() || !requested.starts_with(&project) {
             return None;
         }
     }
@@ -75,6 +79,9 @@ pub async fn read<B>(req: &Request<B>) -> Option<Reply> {
     let project = project(req, &params);
     let body = tokio::task::spawn_blocking(move || {
         let file = find(&params, project)?;
+        if file.metadata().ok()?.len() > MAX_SIZE {
+            return None;
+        }
         let body = std::fs::read(&file).ok()?;
         // The original server retries a file that is empty while being written, and
         // recognizes other text encodings.
@@ -91,12 +98,12 @@ pub async fn read<B>(req: &Request<B>) -> Option<Reply> {
     Some(reply)
 }
 
-/// JavaScript writes whole numbers without a fraction.
-fn number(value: f64) -> Value {
+/// JavaScript writes whole numbers without a fraction and very small ones differently.
+fn number(value: f64) -> Option<Value> {
     if value.fract() == 0.0 {
-        json!(value as u64)
+        Some(json!(value as u64))
     } else {
-        json!(value)
+        (value > 1.0).then(|| json!(value))
     }
 }
 
@@ -112,7 +119,7 @@ pub async fn stat<B>(req: &Request<B>) -> Option<Reply> {
             "path": file.to_str()?,
             "isFile": true,
             "size": meta.len(),
-            "mtimeMs": number(millis),
+            "mtimeMs": number(millis)?,
         }))
     })
     .await
@@ -134,7 +141,11 @@ mod tests {
 
     #[test]
     fn writes_numbers_like_javascript() {
-        assert_eq!(number(1798031283533.0).to_string(), "1798031283533");
-        assert_eq!(number(1798031283533.7026).to_string(), "1798031283533.7026");
+        assert_eq!(number(1798031283533.0), Some(json!(1798031283533_u64)));
+        assert_eq!(
+            number(1798031283533.7026).unwrap().to_string(),
+            "1798031283533.7026"
+        );
+        assert_eq!(number(0.000001), None);
     }
 }

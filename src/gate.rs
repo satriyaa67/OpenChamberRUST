@@ -26,6 +26,8 @@ pub fn is_plain_local_get<B>(req: &Request<B>) -> bool {
                 "origin"
                     | "authorization"
                     | "range"
+                    | "if-match"
+                    | "if-unmodified-since"
                     | "upgrade"
                     | "forwarded"
                     | "x-real-ip"
@@ -40,7 +42,11 @@ pub fn is_plain_local_get<B>(req: &Request<B>) -> bool {
 /// Exact names only: `openchamber-preview.localhost` serves other content.
 fn is_loopback_host(host: &str) -> bool {
     let name = match host.rsplit_once(':') {
-        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
+        Some((name, port))
+            if port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok() =>
+        {
+            name
+        }
         _ => host,
     };
     name.eq_ignore_ascii_case("localhost") || matches!(name, "127.0.0.1" | "[::1]")
@@ -92,6 +98,9 @@ mod tests {
             "192.168.1.5:3000",
             "openchamber-preview.localhost:3000",
             "localhost.evil.com",
+            "localhost:65536",
+            "localhost:",
+            "localhost:+80",
         ] {
             assert!(!is_plain_local_get(&get(&[("host", host)])), "{host}");
         }
@@ -100,8 +109,15 @@ mod tests {
             "origin",
             "authorization",
             "range",
+            "if-match",
+            "if-unmodified-since",
+            "upgrade",
+            "forwarded",
             "x-forwarded-for",
             "x-real-ip",
+            "cf-connecting-ip",
+            "true-client-ip",
+            "x-http-method-override",
             "x-openchamber-relay-proof",
         ] {
             assert!(

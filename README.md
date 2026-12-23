@@ -21,6 +21,9 @@ This covers local requests from a browser, with or without a UI password. The or
 still decides on every request whether the browser is signed in. Paired devices and tunnels are
 forwarded. Git status stays with the original server because it also updates state kept there.
 
+Two differences are intended. Answers from Rust are not compressed, because they never leave this
+computer. The original also remembers for up to a minute that a folder was missing; Rust looks again.
+
 Errors and unusual requests always go to the original server. If the installed original is not
 the version in `compat.json`, everything is forwarded.
 

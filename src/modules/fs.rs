@@ -1,6 +1,6 @@
 //! `GET /api/fs/list` and `GET /api/fs/directory-stat` for existing local folders.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use hyper::{
     Request,
@@ -8,7 +8,7 @@ use hyper::{
 };
 use serde::Serialize;
 
-use super::{json, params, plain_path};
+use super::{is_real, json, params, plain_path};
 use crate::proxy::Reply;
 
 #[derive(Serialize)]
@@ -28,9 +28,12 @@ struct Listing<'a> {
 }
 
 fn read_entries(requested: &str) -> Option<Vec<Entry>> {
-    let real: PathBuf = std::fs::canonicalize(requested).ok()?;
+    let real = Path::new(requested);
+    if !is_real(real) {
+        return None;
+    }
     let mut entries = Vec::new();
-    for entry in std::fs::read_dir(&real).ok()? {
+    for entry in std::fs::read_dir(real).ok()? {
         let entry = entry.ok()?;
         let name = entry.file_name().into_string().ok()?;
         let kind = entry.file_type().ok()?;

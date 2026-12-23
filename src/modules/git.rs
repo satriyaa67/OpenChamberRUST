@@ -199,7 +199,7 @@ const LOG_FORMAT_ALL: &str =
 
 fn parse_log(output: &str) -> Option<Vec<Commit>> {
     // The original server's own separators; it would split such a text differently.
-    if output.contains(" ò") {
+    if output.contains(" ò") || output.contains("òò") {
         return None;
     }
     let mut commits = Vec::new();
@@ -258,7 +258,15 @@ async fn log<B>(env: &ShellEnv, req: &Request<B>) -> Option<Reply> {
         None => 50,
     };
     let count = format!("--max-count={count}");
-    let root = root_of(env, directory(&params)?).await?;
+    let directory = directory(&params)?;
+    // With these the original server's log holds other text; no match exits with 1.
+    let settings = r"^(i18n\..*encoding|log\.showsignature)$";
+    let settings = ["config", "--name-only", "--get-regexp", settings];
+    let (root, settings) = tokio::join!(root_of(env, directory), run(env, directory, &settings));
+    let root = root?;
+    if settings?.0 != 1 {
+        return None;
+    }
     let all = params.get("all").is_some_and(|value| value == "true");
     let output = if all {
         let args = [

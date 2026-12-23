@@ -59,8 +59,12 @@ pub async fn branches<B>(env: &ShellEnv, req: &Request<B>) -> Option<Reply> {
 }
 
 /// JavaScript moves names that are whole numbers to the front of an object.
+fn is_special_key(name: &str) -> bool {
+    name.bytes().all(|byte| byte.is_ascii_digit()) || name == "__proto__"
+}
+
 fn insert(map: &mut Map<String, Value>, name: &str, value: Value) -> Option<()> {
-    if name.bytes().all(|byte| byte.is_ascii_digit()) || name == "__proto__" {
+    if is_special_key(name) {
         return None;
     }
     map.insert(name.into(), value);
@@ -177,7 +181,8 @@ fn parse_remotes(output: &str) -> Option<Vec<Remote<'_>>> {
     while let Some(fetch) = lines.next() {
         let (name, fetch) = fetch.split_once('\t')?;
         let (same, push) = lines.next()?.split_once('\t')?;
-        if name != same {
+        // The original server collects them in an object, which moves or loses these.
+        if name != same || is_special_key(name) {
             return None;
         }
         remotes.push(Remote {
@@ -202,7 +207,7 @@ async fn config(env: &ShellEnv, directory: &str, scope: &str, key: &str) -> Opti
     let (code, output) = run(env, directory, &args).await?;
     match (code, output.strip_suffix('\0')) {
         (1, None) if output.is_empty() => Some(None),
-        (0, Some(value)) if !value.contains('\0') => Some(Some(value.to_owned())),
+        (0, Some(value)) if !value.contains(['\0', '\n']) => Some(Some(value.to_owned())),
         _ => None,
     }
 }

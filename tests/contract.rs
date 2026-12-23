@@ -155,8 +155,8 @@ impl Answer {
     }
 
     /// Everything except transport details, the clock, and Express' advertisement.
-    /// `Vary`, `Accept-Ranges` and `Last-Modified` announce compression, ranges and
-    /// date checks, which the gateway leaves to the original server.
+    /// `Accept-Ranges` and `Last-Modified` announce ranges and date checks, which the gateway
+    /// leaves to the original server. It does not compress, as it only answers this computer.
     fn compared_headers(&self) -> BTreeMap<&str, &str> {
         const IGNORED: [&str; 11] = [
             "connection",
@@ -299,7 +299,40 @@ fn module_ui_static() {
         }
     }
     for name in by_type.values() {
-        gateway.same("GET", &format!("/assets/{name}"), &[], "");
+        let target = format!("/assets/{name}");
+        // The original server knows no type for these.
+        if name.ends_with(".onnx") {
+            gateway.forwarded("GET", &target, &[], "");
+        } else {
+            gateway.native(&target);
+        }
+    }
+    let script = format!("/assets/{}", by_type["js"]);
+    for target in ["/", script.as_str()] {
+        let tag = gateway.native(target).headers["etag"].clone();
+        for (name, value) in [
+            ("Cache-Control", "x-no-cache"),
+            ("Cache-Control", "max-age=0"),
+        ] {
+            let headers = [("If-None-Match", tag.as_str()), (name, value)];
+            let answer = gateway.same("GET", target, &headers, "");
+            assert_eq!((answer.status, answer.is_native()), (304, true));
+        }
+        let fresh = [
+            ("If-None-Match", tag.as_str()),
+            ("Cache-Control", "no-cache"),
+        ];
+        let answer = gateway.same("GET", target, &fresh, "");
+        assert_eq!((answer.status, answer.is_native()), (200, true));
+        for (name, value) in [
+            ("If-None-Match", "*"),
+            ("If-Match", "\"nomatch\""),
+            ("If-Unmodified-Since", "Sat, 01 Jan 2000 00:00:00 GMT"),
+            ("If-Modified-Since", "Sat, 01 Jan 2050 00:00:00 GMT"),
+            ("Host", "localhost:99999999"),
+        ] {
+            gateway.forwarded("GET", target, &[(name, value)], "");
+        }
     }
     gateway.forwarded("GET", "/assets/%2e%2e/%2e%2e/package.json", &[], "");
     gateway.forwarded("GET", "/assets/missing.js", &[], "");
@@ -320,11 +353,20 @@ fn module_fs_list() {
     gateway.native(&format!(
         "/api/fs/list?path={root}%2F&respectGitignore=false"
     ));
-    for folder in ["Zeta", "Zeta/inner", "link-folder"] {
+    for folder in ["Zeta", "Zeta/inner"] {
         gateway.native(&format!("/api/fs/list?path={}", at(folder)));
     }
     let directory = [("X-OpenCode-Directory", root.as_str())];
     assert!(gateway.same("GET", &list, &directory, "").is_native());
+
+    let twice = [directory[0], directory[0]];
+    assert_eq!(gateway.forwarded("GET", &list, &twice, "").status, 400);
+    // The original server remembers where a link pointed.
+    let link = format!("/api/fs/list?path={}", at("link-folder"));
+    gateway.forwarded("GET", &link, &[], "");
+    std::fs::remove_file(project.join("link-folder")).unwrap();
+    std::os::unix::fs::symlink(project.join("Zeta/inner"), project.join("link-folder")).unwrap();
+    gateway.forwarded("GET", &link, &[], "");
 
     // Cache validation.
     let tag = [("If-None-Match", listing.headers["etag"].as_str())];
@@ -465,11 +507,23 @@ fn module_fs_search() {
             let answer = gateway.same("GET", &target, &[], "");
             // Ties between names outside ASCII are the original server's to order.
             assert!(
-                answer.is_native() || query.len() < 3,
+                answer.is_native() || ["m", "ab", "f1"].contains(&query),
                 "{target} was forwarded"
             );
         }
     }
+    gateway.native(&format!("{base}&query=&limit=3"));
+    use std::os::unix::fs::PermissionsExt;
+    let closed = project.join("kapali");
+    for folder in ["a", "b", "c"] {
+        std::fs::create_dir_all(closed.join(folder)).unwrap();
+        std::fs::write(closed.join(folder).join("x"), "").unwrap();
+    }
+    let mode = |mode| std::fs::set_permissions(closed.join("b"), PermissionsExt::from_mode(mode));
+    mode(0).unwrap();
+    let target = format!("/api/fs/search?directory={}&limit=1", encode(&closed));
+    gateway.forwarded("GET", &target, &[], "");
+    mode(0o755).unwrap();
     let plain = encode(&project.join("Zeta"));
     gateway.native(&format!("/api/fs/search?directory={plain}&query=file"));
     let missing = encode(&project.join("missing"));
@@ -585,6 +639,20 @@ fn module_git_read() {
         gateway.forwarded("GET", &target, &[], "");
     }
 
+    // Text and settings that change what the original server reads from the log.
+    let log = format!("/api/git/log?directory={dir}");
+    for (key, value) in [
+        ("log.showSignature", "true"),
+        ("i18n.logOutputEncoding", "ISO-8859-1"),
+    ] {
+        git(&project, &["config", key, value]);
+        gateway.forwarded("GET", &log, &[], "");
+        git(&project, &["config", "--unset", key]);
+    }
+    gateway.native(&log);
+    commit("x\n\nòòòòòò eklenmiş");
+    gateway.forwarded("GET", &log, &[], "");
+
     // Variables the user sets for Git are applied by the original server.
     std::fs::write(gateway.home.join("data/environment.json"), "{}").unwrap();
     gateway.forwarded("GET", &format!("/api/git/log?directory={dir}"), &[], "");
@@ -654,14 +722,10 @@ fn module_fs_read() {
         ] {
             gateway.native(&target(&project.join(name), &inside));
         }
-        gateway.native(&target(
-            &alias.join("a.txt"),
-            &format!("&directory={}", encode(&alias)),
-        ));
-        gateway.native(&target(
-            &project.join("a.txt"),
-            &format!("&directory={}", encode(&alias)),
-        ));
+        for file in [alias.join("a.txt"), project.join("a.txt")] {
+            let target = target(&file, &format!("&directory={}", encode(&alias)));
+            gateway.forwarded("GET", &target, &[], "");
+        }
         gateway.native(&target(&secret, "&allowOutsideWorkspace=true"));
 
         // Outside the project, not a file, missing, no project, remote or unusual.
@@ -699,9 +763,25 @@ fn module_fs_read() {
         ];
         let answer = gateway.same("GET", &target(&project.join("a.txt"), ""), &encoded, "");
         assert!(answer.is_native());
+        for second in ["uri", "no"] {
+            let twice = [
+                encoded[0],
+                encoded[1],
+                ("x-opencode-directory-encoding", second),
+            ];
+            gateway.forwarded("GET", &target(&project.join("a.txt"), ""), &twice, "");
+        }
         let other = sibling.to_str().unwrap().replace('ş', "s");
         gateway.forwarded("GET", &plain, &[("x-opencode-directory", &other)], "");
     }
+    // Too large to hold in memory. Not compared: the original server would send all of it.
+    let large = std::fs::File::create(project.join("dev.txt")).unwrap();
+    large.set_len(537_000_000).unwrap();
+    let target = format!(
+        "/api/fs/read?path={}&directory={dir}",
+        encode(&project.join("dev.txt"))
+    );
+    assert_eq!(gateway.forwarded("GET", &target, &[], "").status, 500);
     // Other encodings are recognized by the original server only.
     for name in ["latin.txt", "blob.bin"] {
         let target = format!(
@@ -808,6 +888,20 @@ fn module_git_refs() {
         &["config", "--add", "user.email", "z@example.com"],
     );
     gateway.forwarded("GET", &ask("current-identity", &dir), &[], "");
+
+    git(&project, &["config", "--unset-all", "user.email"]);
+    git(&project, &["config", "user.name", "iki\nsatır"]);
+    gateway.forwarded("GET", &ask("current-identity", &dir), &[], "");
+    gateway.forwarded("GET", &ask("has-local-identity", &dir), &[], "");
+    for name in ["10", "__proto__"] {
+        git(&project, &["config", &format!("remote.{name}.url"), github]);
+        gateway.forwarded("GET", &ask("remotes", &dir), &[], "");
+        git(
+            &project,
+            &["config", "--remove-section", &format!("remote.{name}")],
+        );
+    }
+    gateway.native(&ask("remotes", &dir));
 
     // The age of a stash is shown in words, so give it one that does not change.
     for text in ["2\n", "3\n"] {
@@ -947,47 +1041,94 @@ fn refusals_survive() {
     gateway.forwarded("GET", &list, &[("X-Forwarded-For", "203.0.113.7")], "");
 }
 
+/// Every route that Rust answers, on data that exists, so only the sign-in can refuse it.
+/// A module that is switched off still has to refuse, but need not answer in Rust.
 #[test]
 fn with_a_password() {
-    let gateway = Gateway::start(
-        "locked",
-        &[("OPENCHAMBER_UI_PASSWORD", "only-for-this-test")],
+    let env = [("OPENCHAMBER_UI_PASSWORD", "only-for-this-test")];
+    let gateway = Gateway::start("locked", &env);
+    let project = gateway.home.join("depo");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("a.txt"), "1\n").unwrap();
+    git(&project, &["init", "-q"]);
+    git(&project, &["add", "-A"]);
+    git(&project, &["commit", "-q", "-m", "ilk"]);
+    git(&project, &["commit", "-q", "--allow-empty", "-m", "iki"]);
+    git(
+        &project,
+        &["remote", "add", "origin", "https://example.com/a.git"],
     );
-    let list = format!("/api/fs/list?path={}", encode(&gateway.home));
-    assert_eq!(gateway.forwarded("GET", &list, &[], "").status, 401);
-    assert_eq!(
-        gateway
-            .forwarded(
-                "GET",
-                &format!("/api/fs/directory-stat?path={}", encode(&gateway.home)),
-                &[],
-                ""
-            )
-            .status,
-        401
-    );
-
-    let search = format!("/api/fs/search?query=x&directory={}", encode(&gateway.home));
-    let log = format!("/api/git/log?directory={}", encode(&gateway.home));
-    let read = format!(
-        "/api/fs/read?allowOutsideWorkspace=true&path={}",
-        encode(&gateway.home.join("data/settings.json"))
-    );
-    for target in [&search, &log, &read, &"/api/git/global-identity".into()] {
-        assert_eq!(gateway.forwarded("GET", target, &[], "").status, 401);
+    let dir = encode(&project);
+    let file = encode(&project.join("a.txt"));
+    let mut targets = vec![
+        ("fs-list", format!("/api/fs/list?path={dir}")),
+        (
+            "fs-directory-stat",
+            format!("/api/fs/directory-stat?path={dir}"),
+        ),
+        (
+            "fs-search",
+            format!("/api/fs/search?query=a&directory={dir}"),
+        ),
+        (
+            "fs-read",
+            format!("/api/fs/read?path={file}&directory={dir}"),
+        ),
+        (
+            "fs-read",
+            format!("/api/fs/stat?path={file}&directory={dir}"),
+        ),
+        ("git-refs", "/api/git/global-identity".into()),
+    ];
+    for (module, routes) in [
+        (
+            "git-read",
+            "toplevel primary-root log commit-files&hash=HASH commit-diff&hash=HASH commit-file-diff&hash=HASH&path=a.txt",
+        ),
+        (
+            "git-refs",
+            "branches remotes remote-url current-identity has-local-identity worktree-type check stashes",
+        ),
+        (
+            "git-range",
+            "range-diff&base=HASH&head=HASH range-files&base=HASH&head=HASH",
+        ),
+    ] {
+        let hash = git(&project, &["rev-parse", "HEAD"]);
+        for route in routes.replace("HASH", &hash).split(' ') {
+            let (route, rest) = route.split_once('&').unwrap_or((route, ""));
+            targets.push((module, format!("/api/git/{route}?directory={dir}&{rest}")));
+        }
+    }
+    let compat = include_str!("../compat.json");
+    for (_, target) in &targets {
+        assert_eq!(
+            gateway.forwarded("GET", target, &[], "").status,
+            401,
+            "{target}"
+        );
     }
 
-    // Signing in through the gateway opens the API; signing out or a forged cookie closes it.
+    // Signing in through the gateway opens the API; a forged cookie or signing out closes it.
     let json = [("Content-Type", "application/json")];
     let password = "{\"password\":\"only-for-this-test\"}";
     let login = send(gateway.port, "POST", "/auth/session", &json, password);
     assert_eq!(login.status, 200, "{}", login.text());
     let cookie = login.headers["set-cookie"].split(';').next().unwrap();
-    let listed = send(gateway.port, "GET", &list, &[("Cookie", cookie)], "");
-    assert_eq!(listed.status, 200);
     let forged = format!("{}x", &cookie[..cookie.len() - 4]);
-    let refused = send(gateway.port, "GET", &list, &[("Cookie", &forged)], "");
-    assert_eq!((refused.status, refused.is_native()), (401, false));
+    for (module, target) in &targets {
+        let answer = send(gateway.port, "GET", target, &[("Cookie", cookie)], "");
+        // The file did not change in the last commit's parent, so both sides exist.
+        assert_eq!(answer.status, 200, "{target}: {}", answer.text());
+        let enabled = compat.contains(&format!("\"{module}\""));
+        assert_eq!(answer.is_native(), enabled, "{target}");
+        let refused = send(gateway.port, "GET", target, &[("Cookie", &forged)], "");
+        assert_eq!(
+            (refused.status, refused.is_native()),
+            (401, false),
+            "{target}"
+        );
+    }
 }
 
 #[test]

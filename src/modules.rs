@@ -121,46 +121,22 @@ impl Modules {
             return None;
         }
         let path = req.uri().path();
-        let on = |name: &str| self.enabled.contains(name);
+        let module = module_of(path);
+        if !self.enabled.contains(module) {
+            return None;
+        }
+        // The only place that lets a request reach data, so no route can miss it.
+        if module != "ui-static" && !gate::is_authorized(proxy, req.headers()).await {
+            return None;
+        }
         let mut reply = match path {
-            "/api/fs/list" if on("fs-list") => {
-                let (open, reply) =
-                    tokio::join!(gate::is_authorized(proxy, req.headers()), fs::list(req));
-                reply.filter(|_| open)?
-            }
-            "/api/fs/directory-stat" if on("fs-directory-stat") => {
-                let (open, reply) = tokio::join!(
-                    gate::is_authorized(proxy, req.headers()),
-                    fs::directory_stat(req)
-                );
-                reply.filter(|_| open)?
-            }
-            "/api/fs/search" if on("fs-search") => {
-                if !gate::is_authorized(proxy, req.headers()).await {
-                    return None;
-                }
-                search::search(req, &self.env).await?
-            }
-            "/api/fs/read" | "/api/fs/stat" if on("fs-read") => {
-                if !gate::is_authorized(proxy, req.headers()).await {
-                    return None;
-                }
-                if path == "/api/fs/read" {
-                    fs_read::read(req).await?
-                } else {
-                    fs_read::stat(req).await?
-                }
-            }
-            _ if path.starts_with("/api/git/") => {
-                if !git::module_of(path).is_some_and(on)
-                    || !gate::is_authorized(proxy, req.headers()).await
-                {
-                    return None;
-                }
-                self.git.as_ref()?.answer(req).await?
-            }
-            _ if on("ui-static") => self.ui.answer(req).await?,
-            _ => return None,
+            "/api/fs/list" => fs::list(req).await?,
+            "/api/fs/directory-stat" => fs::directory_stat(req).await?,
+            "/api/fs/search" => search::search(req, &self.env).await?,
+            "/api/fs/read" => fs_read::read(req).await?,
+            "/api/fs/stat" => fs_read::stat(req).await?,
+            _ if module == "ui-static" => self.ui.answer(req).await?,
+            _ => self.git.as_ref()?.answer(req).await?,
         };
         for (name, value) in &self.common_headers {
             reply.headers_mut().insert(name.clone(), value.clone());
@@ -169,6 +145,21 @@ impl Modules {
             .headers_mut()
             .insert("x-openchamber-rust", HeaderValue::from_static("rust"));
         Some(reply)
+    }
+}
+
+/// The module that answers a path. An API path of no module gets a name that is never enabled.
+fn module_of(path: &str) -> &'static str {
+    match path {
+        "/api/fs/list" => "fs-list",
+        "/api/fs/directory-stat" => "fs-directory-stat",
+        "/api/fs/search" => "fs-search",
+        "/api/fs/read" | "/api/fs/stat" => "fs-read",
+        _ => match git::module_of(path) {
+            Some(module) => module,
+            None if path == "/" || path.starts_with("/assets/") => "ui-static",
+            None => "",
+        },
     }
 }
 
@@ -197,12 +188,23 @@ fn plain_path(value: &str) -> Option<&str> {
     (plain && clean && !remote).then_some(path)
 }
 
+/// Whether a folder's path has no links in it. The original server remembers for ten minutes
+/// where a link pointed, so it answers for the others.
+fn is_real(folder: &Path) -> bool {
+    std::fs::canonicalize(folder).is_ok_and(|real| real.as_os_str() == folder.as_os_str())
+}
+
 type Params = BTreeMap<String, String>;
 
 /// The query, if every parameter is known, appears once and is valid text.
 fn params<B>(req: &Request<B>, known: &[&str]) -> Option<Params> {
     // The header names the active project and can route the request to another machine.
-    for value in req.headers().get_all("x-opencode-directory") {
+    let mut directories = req.headers().get_all("x-opencode-directory").iter();
+    let directory = directories.next();
+    if directories.next().is_some() {
+        return None;
+    }
+    if let Some(value) = directory {
         let value = value.to_str().ok()?.replace('+', "%2B");
         let decoded = form_urlencoded::parse(format!("v={value}").as_bytes())
             .next()?
@@ -244,9 +246,15 @@ fn reply_with<B>(
     {
         return None;
     }
-    let no_cache = headers
-        .get(header::CACHE_CONTROL)
-        .is_some_and(|value| value.as_bytes().windows(8).any(|part| part == b"no-cache"));
+    let list = |name| {
+        let value = headers.get(name)?.to_str().ok()?;
+        Some(value.split(',').map(str::trim))
+    };
+    let no_cache =
+        list(header::CACHE_CONTROL).is_some_and(|mut parts| parts.any(|part| part == "no-cache"));
+    if list(header::IF_NONE_MATCH).is_some_and(|mut tags| tags.any(|tag| tag == "*")) {
+        return None;
+    }
     let unchanged = !no_cache
         && headers
             .get(header::IF_NONE_MATCH)

@@ -15,7 +15,7 @@ use hyper::{
 };
 use serde::Serialize;
 
-use super::{git::plain_number, json, params, plain_path};
+use super::{git::plain_number, is_real, json, params, plain_path};
 use crate::{proxy::Reply, shell_env::ShellEnv};
 
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -170,8 +170,8 @@ fn ignored_below(env: &ShellEnv, root: &Path) -> HashSet<Vec<u8>> {
 
 fn find(env: &ShellEnv, search: &Search) -> Option<Vec<Found>> {
     let started = Instant::now();
-    let root = std::fs::canonicalize(&search.root).ok()?;
-    if !root.is_dir() {
+    let root = PathBuf::from(&search.root);
+    if !is_real(&root) || !root.is_dir() {
         return None;
     }
     let mut found = Vec::new();
@@ -238,6 +238,11 @@ fn find(env: &ShellEnv, search: &Search) -> Option<Vec<Found>> {
                     score,
                 });
                 if search.query.is_empty() && found.len() >= search.limit {
+                    // The original server has opened the next folders by now and fails if
+                    // it may not read one.
+                    if queue.iter().any(|next| std::fs::read_dir(&next.0).is_err()) {
+                        return None;
+                    }
                     break 'folders;
                 }
             }
