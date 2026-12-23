@@ -1,15 +1,62 @@
 //! Decides which requests Rust may answer. Anything unusual goes to the original
 //! server unchanged, so a doubt here costs speed, never correctness.
 
-use hyper::{HeaderMap, Method, Request, header};
+use hyper::{
+    HeaderMap, Method, Request,
+    header::{self, HeaderName},
+};
 
 use crate::proxy::Proxy;
 
-/// A plain local GET: no proxy in front, no relay, no client token, no foreign origin.
+/// Larger bodies are streamed to the original server instead of being held in memory.
+const MAX_BODY: u64 = 16 * 1024 * 1024;
+
 pub fn is_plain_local_get<B>(req: &Request<B>) -> bool {
-    if req.method() != Method::GET {
+    req.method() == Method::GET
+        && !req.headers().contains_key(header::ORIGIN)
+        && is_plain_local(req)
+}
+
+/// A POST with a small, complete body that no other website can have sent.
+pub fn is_plain_local_post<B>(req: &Request<B>) -> bool {
+    let headers = req.headers();
+    let text = |name| match headers.get(name) {
+        Some(value) => value.to_str().ok(),
+        None => Some(""),
+    };
+    let (Some(host), Some(origin), Some(site), Some(length)) = (
+        text(header::HOST),
+        text(header::ORIGIN),
+        text(HeaderName::from_static("sec-fetch-site")),
+        text(header::CONTENT_LENGTH),
+    ) else {
         return false;
-    }
+    };
+    // Without a port the original server also adds headers for its own mobile app.
+    let has_port = host
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
+    let own_page = origin.is_empty()
+        || (has_port && origin == format!("http://{}", host.to_ascii_lowercase()));
+    let single = headers.iter().all(|(name, _)| {
+        !matches!(
+            name.as_str(),
+            "origin" | "sec-fetch-site" | "content-length" | "content-type"
+        ) || headers.get_all(name).iter().count() == 1
+    });
+    req.method() == Method::POST
+        && own_page
+        && site != "cross-site"
+        && single
+        && length.parse::<u64>().is_ok_and(|length| length <= MAX_BODY)
+        && !headers.contains_key(header::EXPECT)
+        && !headers.contains_key(header::CONTENT_ENCODING)
+        && !headers.contains_key(header::TRANSFER_ENCODING)
+        && is_plain_local(req)
+}
+
+/// No proxy in front, no relay, no client token.
+fn is_plain_local<B>(req: &Request<B>) -> bool {
     let headers = req.headers();
     let mut hosts = headers.get_all(header::HOST).iter();
     let (Some(host), None) = (
@@ -23,8 +70,7 @@ pub fn is_plain_local_get<B>(req: &Request<B>) -> bool {
             let name = name.as_str();
             matches!(
                 name,
-                "origin"
-                    | "authorization"
+                "authorization"
                     | "range"
                     | "if-match"
                     | "if-unmodified-since"
@@ -89,6 +135,46 @@ mod tests {
         for host in ["localhost:3000", "127.0.0.1", "[::1]:3000", "LOCALHOST"] {
             assert!(is_plain_local_get(&get(&[("host", host)])), "{host}");
         }
+    }
+
+    #[test]
+    fn accepts_changes_only_from_its_own_page() {
+        let post = |extra: &[(&'static str, &'static str)]| {
+            let mut req = get(&[("host", "localhost:3000"), ("content-length", "2")]);
+            *req.method_mut() = Method::POST;
+            for (name, value) in extra {
+                let name = HeaderName::from_static(name);
+                if name == "host" || name == "content-length" {
+                    req.headers_mut().remove(&name);
+                }
+                req.headers_mut().append(name, value.parse().unwrap());
+            }
+            is_plain_local_post(&req)
+        };
+        assert!(post(&[]));
+        let origin = ("origin", "http://localhost:3000");
+        assert!(post(&[origin, ("sec-fetch-site", "same-origin")]));
+        for extra in [
+            &[("origin", "http://evil.example")][..],
+            &[("origin", "http://localhost:3001")],
+            &[("origin", "https://localhost:3000")],
+            &[("origin", "null")],
+            &[origin, origin],
+            &[("sec-fetch-site", "cross-site")],
+            &[origin, ("sec-fetch-site", "cross-site")],
+            &[("host", "localhost"), ("origin", "http://localhost")],
+            &[("host", "evil.example")],
+            &[("content-length", "99999999")],
+            &[("content-length", "x")],
+            &[("transfer-encoding", "chunked")],
+            &[("content-encoding", "gzip")],
+            &[("expect", "100-continue")],
+            &[("authorization", "Bearer x")],
+            &[("x-forwarded-for", "1.2.3.4")],
+        ] {
+            assert!(!post(extra), "{extra:?}");
+        }
+        assert!(!is_plain_local_post(&get(&[("host", "localhost:3000")])));
     }
 
     #[test]

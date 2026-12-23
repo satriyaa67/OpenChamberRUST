@@ -9,7 +9,8 @@ mod upstream;
 
 use std::{net::SocketAddr, sync::Arc};
 
-use hyper::{Request, body::Incoming, server::conn::http1, service::service_fn};
+use http_body_util::BodyExt;
+use hyper::{Request, StatusCode, body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 
@@ -52,6 +53,22 @@ async fn handle(
     app: Arc<App>,
     req: Request<Incoming>,
 ) -> Result<proxy::Reply, std::convert::Infallible> {
+    if app.modules.may_change(&req) {
+        let (parts, body) = req.into_parts();
+        let Ok(body) = body.collect().await else {
+            return Ok(proxy::error_reply(
+                StatusCode::BAD_REQUEST,
+                "Incomplete body",
+            ));
+        };
+        let req = Request::from_parts(parts, body.to_bytes());
+        // A task of its own, so a change is finished even if the browser stops waiting.
+        let change = tokio::spawn(async move { app.modules.change(req, &app.proxy).await });
+        return Ok(change.await.unwrap_or_else(|error| {
+            eprintln!("a file change failed: {error}");
+            proxy::error_reply(StatusCode::INTERNAL_SERVER_ERROR, "The change failed")
+        }));
+    }
     if let Some(reply) = app.modules.try_answer(&req, &app.proxy).await {
         return Ok(reply);
     }

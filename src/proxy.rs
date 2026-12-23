@@ -89,7 +89,10 @@ impl Proxy {
         Ok(self.client.request(req).await?)
     }
 
-    pub async fn forward(&self, mut req: Request<Incoming>) -> Reply {
+    pub async fn forward<B>(&self, mut req: Request<B>) -> Reply
+    where
+        B: hyper::body::Body<Data = Bytes, Error = hyper::Error> + Send + Sync + 'static,
+    {
         let path = req
             .uri()
             .path_and_query()
@@ -147,7 +150,7 @@ impl Proxy {
     }
 }
 
-fn error_reply(status: StatusCode, message: &str) -> Reply {
+pub fn error_reply(status: StatusCode, message: &str) -> Reply {
     let body = serde_json::json!({ "error": message }).to_string();
     let mut reply = Response::new(full(body));
     *reply.status_mut() = status;

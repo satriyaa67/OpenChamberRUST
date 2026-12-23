@@ -13,6 +13,8 @@ the routes ported so far and forwards the rest, including WebSockets and event s
 | `fs-list`, `fs-directory-stat` | `GET /api/fs/list`, `GET /api/fs/directory-stat` |
 | `fs-search` | `GET /api/fs/search` |
 | `fs-read` | `GET /api/fs/read`, `GET /api/fs/stat` |
+| `fs-write`, `fs-change` | `POST /api/fs/` `write`, `create`, `mkdir`, `rename`, `delete` |
+| `fs-upload` | `POST /api/fs/upload` up to 16 MB |
 | `git-refs` | `GET /api/git/` `branches`, `remotes`, `remote-url`, `current-identity`, `global-identity`, `has-local-identity`, `worktree-type`, `check`, `stashes` |
 | `git-range` | `GET /api/git/` `range-diff`, `range-files` |
 | `git-read` | `GET /api/git/` `log`, `commit-files`, `commit-diff`, `commit-file-diff`, `toplevel`, `primary-root` |
@@ -24,7 +26,8 @@ forwarded. Git status stays with the original server because it also updates sta
 Two differences are intended. Answers from Rust are not compressed, because they never leave this
 computer. The original also remembers for up to a minute that a folder was missing; Rust looks again.
 
-Errors and unusual requests always go to the original server. If the installed original is not
+Errors and unusual requests go to the original server. A change to files is made by one of the two,
+never both: if Rust fails halfway through one, it reports the error itself. If the installed original is not
 the version in `compat.json`, everything is forwarded.
 
 ## Run

@@ -2,6 +2,7 @@
 //! plain success, and the original server then produces the answer, errors included.
 
 mod fs;
+mod fs_change;
 mod fs_read;
 mod git;
 mod git_refs;
@@ -17,6 +18,7 @@ use std::{
 use base64::Engine;
 use hyper::{
     Request, Response, StatusCode,
+    body::Bytes,
     header::{self, HeaderMap, HeaderName, HeaderValue},
 };
 use sha1::{Digest, Sha1};
@@ -39,6 +41,7 @@ pub struct Modules {
     ui: ui_static::UiStatic,
     env: Arc<ShellEnv>,
     git: Option<git::Git>,
+    turns: fs_change::Turns,
     common_headers: HeaderMap,
 }
 
@@ -91,6 +94,16 @@ impl Modules {
         {
             enabled.remove("ui-static");
         }
+        // The original server then adds headers for pages of other local servers.
+        let is_on = |name| std::env::var_os(name).is_some_and(|value| value == "1");
+        if is_on("OPENCHAMBER_ELECTRON_DEV") || is_on("OPENCHAMBER_ALLOW_DEV_ORIGINS") {
+            for name in ["fs-write", "fs-change", "fs-upload"] {
+                enabled.remove(name);
+            }
+        }
+        if std::env::var_os("OPENCHAMBER_FS_UPLOAD_MAX_BYTES").is_some() {
+            enabled.remove("fs-upload");
+        }
         let env = Arc::new(ShellEnv::load().await);
         let git = git::Git::new(env.clone());
         if git.is_none() {
@@ -103,6 +116,7 @@ impl Modules {
             ui: ui_static::UiStatic::new(dist),
             env,
             git,
+            turns: fs_change::Turns::default(),
             common_headers,
         })
     }
@@ -138,13 +152,35 @@ impl Modules {
             _ if module == "ui-static" => self.ui.answer(req).await?,
             _ => self.git.as_ref()?.answer(req).await?,
         };
+        self.mark(&mut reply);
+        Some(reply)
+    }
+
+    /// Whether the request is a change that may be made in Rust, so its body is worth reading.
+    pub fn may_change<B>(&self, req: &Request<B>) -> bool {
+        fs_change::module_of(req.uri().path()).is_some_and(|name| self.enabled.contains(name))
+            && gate::is_plain_local_post(req)
+    }
+
+    /// Makes the change here or lets the original server make it, never both.
+    pub async fn change(&self, req: Request<Bytes>, proxy: &Proxy) -> Reply {
+        let _turn = self.turns.wait(&req).await;
+        if gate::is_authorized(proxy, req.headers()).await
+            && let Some(mut reply) = fs_change::answer(&req).await
+        {
+            self.mark(&mut reply);
+            return reply;
+        }
+        proxy.forward(req.map(full)).await
+    }
+
+    fn mark(&self, reply: &mut Reply) {
         for (name, value) in &self.common_headers {
             reply.headers_mut().insert(name.clone(), value.clone());
         }
         reply
             .headers_mut()
             .insert("x-openchamber-rust", HeaderValue::from_static("rust"));
-        Some(reply)
     }
 }
 
@@ -184,7 +220,8 @@ fn plain_path(value: &str) -> Option<&str> {
         path.strip_prefix(root)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     });
-    let clean = path.trim() == path && !path.contains(['\0', '\\']);
+    // JavaScript also trims the byte order mark.
+    let clean = path.trim() == path && !path.contains(['\0', '\\', '\u{feff}']);
     (plain && clean && !remote).then_some(path)
 }
 
@@ -304,6 +341,7 @@ mod tests {
             "/spaces/x/p",
             "/nodes/x",
             "/a\\b",
+            "/a\u{feff}",
         ] {
             assert_eq!(plain_path(path), None, "{path}");
         }
