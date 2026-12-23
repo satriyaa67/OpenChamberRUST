@@ -33,3 +33,11 @@ switched over together at the end; a request is never handled by both.
 10. Before finishing: `cargo fmt`, `cargo clippy -p oc-<name> --all-targets -- -D warnings`,
     `cargo test -p oc-<name>`. Always with `-p`, and `-j 2`: the machine has 8 GB of memory and
     others are building too.
+11. Changes (anything but a read):
+    - Read and check the whole request body before taking a queue, lock or turn. An unfinished or
+      signed-out request must never delay another one. Order is the order in which bodies are complete.
+    - Once a complete request has arrived, the change runs to its end in its own task, even if the
+      client disconnects at that moment. Test it with a client that closes right after sending.
+    - Queue by the resolved folder or file, so `/.`, `..`, links, letter case and Unicode forms of
+      one path share a queue.
+    - Never report a refusal after part of the change was made, unless the original does the same.
