@@ -5,6 +5,7 @@ mod fs;
 mod fs_change;
 mod fs_read;
 mod git;
+mod git_diff;
 mod git_refs;
 mod git_stage;
 mod saves;
@@ -112,7 +113,7 @@ impl Modules {
         let env = Arc::new(ShellEnv::load().await);
         let git = git::Git::new(env.clone());
         if git.is_none() {
-            for name in ["git-read", "git-refs", "git-range", "git-stage"] {
+            for name in ["git-read", "git-refs", "git-range", "git-diff", "git-stage"] {
                 enabled.remove(name);
             }
         }

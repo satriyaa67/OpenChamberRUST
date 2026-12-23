@@ -7,13 +7,13 @@ use hyper::{Request, body::Bytes};
 use serde::Serialize;
 use serde_json::json;
 
-use super::{Params, git_refs as refs, git_stage, json, params, plain_path};
+use super::{Params, git_diff, git_refs as refs, git_stage, json, params, plain_path};
 use crate::{proxy::Reply, shell_env::ShellEnv};
 
 /// The original server reads command output up to this size.
 const MAX_OUTPUT: usize = 20 * 1024 * 1024;
 /// These it hands out as data URLs, not as text.
-const DOCUMENTS: [&str; 6] = ["docx", "xlsx", "pptx", "odt", "ods", "odp"];
+pub const DOCUMENTS: [&str; 6] = ["docx", "xlsx", "pptx", "odt", "ods", "odp"];
 
 pub struct Git {
     env: Arc<ShellEnv>,
@@ -68,6 +68,8 @@ impl Git {
             "/api/git/worktree-type" => refs::worktree_type(env, req).await,
             "/api/git/check" => refs::check(env, req).await,
             "/api/git/stashes" => refs::stashes(env, req).await,
+            "/api/git/diff" => git_diff::diff(env, req).await,
+            "/api/git/file-diff" => git_diff::file_diff(env, req).await,
             "/api/git/range-diff" => refs::range_diff(env, req).await,
             "/api/git/range-files" => refs::range_files(env, req).await,
             _ => None,
@@ -84,6 +86,7 @@ pub fn module_of(path: &str) -> Option<&'static str> {
         "branches" | "remotes" | "remote-url" | "current-identity" | "global-identity"
         | "has-local-identity" | "worktree-type" | "check" | "stashes" => Some("git-refs"),
         "range-diff" | "range-files" => Some("git-range"),
+        "diff" | "file-diff" => Some("git-diff"),
         _ => None,
     }
 }
@@ -97,12 +100,19 @@ pub async fn git(env: &ShellEnv, directory: &str, args: &[&str]) -> Option<Strin
 /// The exit code and output.
 pub async fn run(env: &ShellEnv, directory: &str, args: &[&str]) -> Option<(i32, String)> {
     let mut command = command(env, directory, args)?;
-    let output = command
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .ok()?;
+    read(command.kill_on_drop(true)).await
+}
+
+/// Like `git`, but the command runs to its end even if nobody waits for the answer.
+pub async fn finish(env: &ShellEnv, directory: &str, args: &[&str]) -> Option<String> {
+    let mut command = command(env, directory, args)?;
+    let task = tokio::spawn(async move { read(&mut command).await });
+    let (code, output) = task.await.ok()??;
+    (code == 0).then_some(output)
+}
+
+async fn read(command: &mut tokio::process::Command) -> Option<(i32, String)> {
+    let output = command.stdout(Stdio::piped()).output().await.ok()?;
     if output.stdout.len() > MAX_OUTPUT {
         return None;
     }

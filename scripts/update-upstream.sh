@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-modules="ui-static fs-list fs-directory-stat fs-search fs-read fs-write fs-change fs-upload git-read git-refs git-range git-stage"
+modules="ui-static fs-list fs-directory-stat fs-search fs-read fs-write fs-change fs-upload git-read git-refs git-range git-diff git-stage"
 core="settings_leave_changes_to_the_original refusals_survive with_a_password streams_and_sockets_pass_through"
 
 current=$(node -p 'require("./compat.json").upstreamVersion')

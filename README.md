@@ -17,6 +17,7 @@ the routes ported so far and forwards the rest, including WebSockets and event s
 | `fs-upload` | `POST /api/fs/upload` up to 16 MB |
 | `git-refs` | `GET /api/git/` `branches`, `remotes`, `remote-url`, `current-identity`, `global-identity`, `has-local-identity`, `worktree-type`, `check`, `stashes` |
 | `git-range` | `GET /api/git/` `range-diff`, `range-files` |
+| `git-diff` | `GET /api/git/` `diff`, `file-diff` (text files that Git knows) |
 | `git-stage` | `POST /api/git/` `stage`, `unstage` |
 | `git-read` | `GET /api/git/` `log`, `commit-files`, `commit-diff`, `commit-file-diff`, `toplevel`, `primary-root` |
 

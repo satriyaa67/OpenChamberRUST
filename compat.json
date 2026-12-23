@@ -12,6 +12,7 @@
     "git-read",
     "git-refs",
     "git-range",
+    "git-diff",
     "git-stage"
   ]
 }

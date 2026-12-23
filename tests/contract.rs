@@ -1636,14 +1636,15 @@ fn module_fs_write_keeps_the_order() {
     }
 
     // A browser that stops waiting does not lose its save.
-    for round in 0..20 {
+    for round in 0..60 {
         let stream = start(
             gateway.port,
             &target,
             "",
             &body(&format!("tur {round}"), ""),
         );
-        std::thread::sleep(Duration::from_millis(3));
+        // From not at all to long enough to be reading the body.
+        std::thread::sleep(Duration::from_micros(200 * (round % 10)));
         drop(stream);
         let saved = (0..100).any(|_| {
             std::thread::sleep(Duration::from_millis(10));
@@ -1773,6 +1774,190 @@ fn module_fs_upload() {
             .flatten()
             .all(|item| !item.file_name().to_string_lossy().contains(".upload-"))
     );
+}
+
+#[test]
+fn module_git_diff() {
+    let gateway = Gateway::start("diff", &[]);
+    let project = gateway.home.join("depo ş");
+    std::fs::create_dir_all(project.join("alt")).unwrap();
+    let write = |name: &str, text: &[u8]| std::fs::write(project.join(name), text).unwrap();
+    git(&project, &["init", "-q"]);
+    let lines = |changed: usize| {
+        (0..40)
+            .map(|n| {
+                if n == changed {
+                    "başka\n".into()
+                } else {
+                    format!("satır {n}\n")
+                }
+            })
+            .collect::<String>()
+    };
+    let same = [
+        "aynı.txt",
+        "crlf.txt",
+        "ikili.bin",
+        "latin.txt",
+        "resim.png",
+        "belge.docx",
+    ];
+    for name in same
+        .iter()
+        .chain(&["a.txt", "alt/ç +&.txt", "eski.txt", "*.txt", "calis.sh"])
+    {
+        write(name, lines(99).as_bytes());
+    }
+    write("ikili.bin", b"\0\x01\x02");
+    write("geç.bin", &[&[b'a'; 9000][..], b"\0"].concat());
+    write("boş.txt", b"");
+    git(&project, &["add", "-A"]);
+    // Nothing is committed yet.
+    let dir = encode(&project);
+    gateway.forwarded(
+        "GET",
+        &format!("/api/git/diff?directory={dir}&path=a.txt"),
+        &[],
+        "",
+    );
+    git(&project, &["commit", "-qm", "ilk"]);
+
+    write("a.txt", lines(5).as_bytes());
+    write("alt/ç +&.txt", lines(7).as_bytes());
+    git(&project, &["add", "a.txt", "alt"]);
+    write("a.txt", lines(30).as_bytes());
+    git(&project, &["mv", "eski.txt", "taşındı.txt"]);
+    write("taşındı.txt", lines(3).as_bytes());
+    write("crlf.txt", lines(4).replace('\n', "\r\n").as_bytes());
+    write("*.txt", b"x");
+    write("boş.txt", "\u{feff}dolu".as_bytes());
+    write("geç.bin", &[&[b'b'; 9000][..], b"\0"].concat());
+    write("ikili.bin", b"\0\x01\x03");
+    write("latin.txt", b"caf\xe9\n");
+    write("resim.png", b"x");
+    write("belge.docx", b"x");
+    write("yeni.txt", b"x\n");
+    write("eklendi.txt", b"x\n");
+    git(&project, &["add", "eklendi.txt"]);
+    std::os::unix::fs::symlink("a.txt", project.join("bağ")).unwrap();
+    std::fs::set_permissions(
+        project.join("calis.sh"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+
+    let state = || git(&project, &["ls-files", "--stage"]);
+    let before = state();
+    for (file, diff, whole, whole_staged) in [
+        ("a.txt", true, true, true),
+        ("alt/ç +&.txt", true, true, true),
+        ("taşındı.txt", true, true, false),
+        ("aynı.txt", true, true, true),
+        ("crlf.txt", true, true, true),
+        ("*.txt", true, true, true),
+        ("boş.txt", true, true, true),
+        ("calis.sh", true, true, true),
+        ("geç.bin", true, true, true),
+        ("ikili.bin", true, true, true),
+        ("latin.txt", false, false, true),
+        ("resim.png", true, false, false),
+        ("belge.docx", true, false, false),
+        ("eklendi.txt", true, true, false),
+        ("yeni.txt", false, false, false),
+        ("bağ", false, false, false),
+        ("alt", false, false, false),
+        ("yok", false, false, false),
+        ("eski.txt", false, false, false),
+        ("../a.txt", false, false, false),
+        ("a.txt/", false, false, false),
+    ] {
+        let path = encode(Path::new(file));
+        for (staged, whole) in [
+            ("", whole),
+            ("&staged=false", whole),
+            ("&staged=true", whole_staged),
+        ] {
+            for (route, native) in [
+                (
+                    "diff",
+                    diff || (file == "latin.txt" && staged == "&staged=true"),
+                ),
+                ("file-diff", whole),
+            ] {
+                let target = format!("/api/git/{route}?directory={dir}&path={path}{staged}");
+                if native {
+                    gateway.native(&target);
+                } else {
+                    gateway.forwarded("GET", &target, &[], "");
+                }
+            }
+        }
+    }
+    let renamed = format!(
+        "path={}&previousPath=eski.txt",
+        encode(Path::new("taşındı.txt"))
+    );
+    let sub = encode(&project.join("alt"));
+    for query in [
+        format!("diff?directory={dir}&{renamed}&staged=true"),
+        format!("diff?directory={dir}&{renamed}"),
+        format!("file-diff?directory={dir}&{renamed}&staged=true"),
+        format!("file-diff?directory={dir}&{renamed}"),
+        format!("diff?directory={dir}&path=a.txt&context=0"),
+        format!("diff?directory={dir}&path=a.txt&context=100000"),
+        format!("diff?directory={sub}&path=a.txt"),
+        format!("file-diff?directory={sub}&path=a.txt"),
+    ] {
+        gateway.native(&format!("/api/git/{query}"));
+    }
+    for query in [
+        format!("diff?directory={dir}&path=a.txt&context=-1"),
+        format!("diff?directory={dir}&path=a.txt&context=x"),
+        format!("diff?directory={dir}"),
+        "diff?path=a.txt".into(),
+        format!("diff?directory={}&path=a.txt", encode(&gateway.home)),
+        format!("file-diff?directory={dir}&path=a.txt&path=b"),
+    ] {
+        gateway.forwarded("GET", &format!("/api/git/{query}"), &[], "");
+    }
+    assert_eq!(state(), before);
+
+    // The user's own settings change the text of a diff for both servers.
+    for (name, value) in [
+        ("diff.algorithm", "histogram"),
+        ("diff.noprefix", "true"),
+        ("diff.mnemonicPrefix", "true"),
+        ("diff.external", "false"),
+        ("core.autocrlf", "true"),
+        ("diff.wordRegex", "."),
+        ("color.ui", "always"),
+    ] {
+        git(&project, &["config", name, value]);
+        for file in ["a.txt", "crlf.txt", "ikili.bin"] {
+            for route in ["diff", "file-diff"] {
+                let target = format!("/api/git/{route}?directory={dir}&path={file}");
+                gateway.native(&target);
+            }
+        }
+        git(&project, &["config", "--unset", name]);
+    }
+
+    // A conflict.
+    git(&project, &["add", "-A"]);
+    git(&project, &["commit", "-qm", "iki"]);
+    git(&project, &["checkout", "-qb", "dal", "HEAD~1"]);
+    write("a.txt", lines(29).replace("satır 30\n", "dal\n").as_bytes());
+    git(&project, &["commit", "-qam", "dal"]);
+    let merge = Command::new("git")
+        .args(["merge", "-q", "main"])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert!(!merge.status.success());
+    for route in ["diff", "file-diff"] {
+        let target = format!("/api/git/{route}?directory={dir}&path=a.txt");
+        gateway.forwarded("GET", &target, &[], "");
+    }
 }
 
 #[test]
