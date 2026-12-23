@@ -7,7 +7,7 @@ use hyper::Request;
 use serde::Serialize;
 use serde_json::json;
 
-use super::{Params, json, params, plain_path};
+use super::{Params, git_refs as refs, json, params, plain_path};
 use crate::{proxy::Reply, shell_env::ShellEnv};
 
 /// The original server reads command output up to this size.
@@ -51,27 +51,43 @@ impl Git {
             "/api/git/commit-files" => commit_files(env, req).await,
             "/api/git/commit-diff" => commit_diff(env, req).await,
             "/api/git/commit-file-diff" => commit_file_diff(env, req).await,
+            "/api/git/branches" => refs::branches(env, req).await,
+            "/api/git/remotes" => refs::remotes(env, req).await,
+            "/api/git/remote-url" => refs::remote_url(env, req).await,
+            "/api/git/current-identity" => refs::current_identity(env, req).await,
+            "/api/git/global-identity" => refs::global_identity(env, req).await,
+            "/api/git/has-local-identity" => refs::has_local_identity(env, req).await,
+            "/api/git/worktree-type" => refs::worktree_type(env, req).await,
+            "/api/git/check" => refs::check(env, req).await,
+            "/api/git/stashes" => refs::stashes(env, req).await,
+            "/api/git/range-diff" => refs::range_diff(env, req).await,
+            "/api/git/range-files" => refs::range_files(env, req).await,
             _ => None,
         }
     }
 }
 
-/// Checked before anything else, so other Git routes are forwarded without delay.
-pub fn is_ported(path: &str) -> bool {
-    matches!(
-        path.strip_prefix("/api/git/"),
-        Some(
-            "toplevel"
-                | "primary-root"
-                | "log"
-                | "commit-files"
-                | "commit-diff"
-                | "commit-file-diff"
-        )
-    )
+/// The module a route belongs to. Checked before anything else, so other Git routes are
+/// forwarded without delay.
+pub fn module_of(path: &str) -> Option<&'static str> {
+    match path.strip_prefix("/api/git/")? {
+        "toplevel" | "primary-root" | "log" | "commit-files" | "commit-diff"
+        | "commit-file-diff" => Some("git-read"),
+        "branches" | "remotes" | "remote-url" | "current-identity" | "global-identity"
+        | "has-local-identity" | "worktree-type" | "check" | "stashes" => Some("git-refs"),
+        "range-diff" | "range-files" => Some("git-range"),
+        _ => None,
+    }
 }
 
-async fn git(env: &ShellEnv, directory: &str, args: &[&str]) -> Option<String> {
+/// The output of a command that succeeded.
+pub async fn git(env: &ShellEnv, directory: &str, args: &[&str]) -> Option<String> {
+    let (code, output) = run(env, directory, args).await?;
+    (code == 0).then_some(output)
+}
+
+/// The exit code and output.
+pub async fn run(env: &ShellEnv, directory: &str, args: &[&str]) -> Option<(i32, String)> {
     let mut command = tokio::process::Command::from(env.git()?);
     command
         .args(args)
@@ -89,13 +105,16 @@ async fn git(env: &ShellEnv, directory: &str, args: &[&str]) -> Option<String> {
         command.env_remove(name);
     }
     let output = command.output().await.ok()?;
-    if !output.status.success() || output.stdout.len() > MAX_OUTPUT {
+    if output.stdout.len() > MAX_OUTPUT {
         return None;
     }
-    String::from_utf8(output.stdout).ok()
+    Some((
+        output.status.code()?,
+        String::from_utf8(output.stdout).ok()?,
+    ))
 }
 
-fn directory(params: &Params) -> Option<&str> {
+pub fn directory(params: &Params) -> Option<&str> {
     plain_path(params.get("directory")?)
 }
 
@@ -113,11 +132,11 @@ fn is_repo_path(value: &str) -> bool {
 }
 
 /// A folder name Git printed. `None` when it would need cleaning up first.
-fn printed_folder(line: &str) -> Option<&str> {
+pub fn printed_folder(line: &str) -> Option<&str> {
     (line.starts_with('/') && line.trim() == line && !line.contains('\\')).then_some(line)
 }
 
-async fn root_of(env: &ShellEnv, directory: &str) -> Option<String> {
+pub async fn root_of(env: &ShellEnv, directory: &str) -> Option<String> {
     let output = git(env, directory, &["rev-parse", "--show-toplevel"]).await?;
     printed_folder(output.strip_suffix('\n')?).map(str::to_owned)
 }

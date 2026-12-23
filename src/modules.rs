@@ -2,7 +2,9 @@
 //! plain success, and the original server then produces the answer, errors included.
 
 mod fs;
+mod fs_read;
 mod git;
+mod git_refs;
 mod search;
 mod ui_static;
 
@@ -92,7 +94,9 @@ impl Modules {
         let env = Arc::new(ShellEnv::load().await);
         let git = git::Git::new(env.clone());
         if git.is_none() {
-            enabled.remove("git-read");
+            for name in ["git-read", "git-refs", "git-range"] {
+                enabled.remove(name);
+            }
         }
         Ok(Self {
             enabled,
@@ -137,8 +141,20 @@ impl Modules {
                 }
                 search::search(req, &self.env).await?
             }
-            _ if path.starts_with("/api/git/") && on("git-read") => {
-                if !git::is_ported(path) || !gate::is_authorized(proxy, req.headers()).await {
+            "/api/fs/read" | "/api/fs/stat" if on("fs-read") => {
+                if !gate::is_authorized(proxy, req.headers()).await {
+                    return None;
+                }
+                if path == "/api/fs/read" {
+                    fs_read::read(req).await?
+                } else {
+                    fs_read::stat(req).await?
+                }
+            }
+            _ if path.starts_with("/api/git/") => {
+                if !git::module_of(path).is_some_and(on)
+                    || !gate::is_authorized(proxy, req.headers()).await
+                {
                     return None;
                 }
                 self.git.as_ref()?.answer(req).await?
@@ -195,7 +211,7 @@ fn params<B>(req: &Request<B>, known: &[&str]) -> Option<Params> {
         plain_path(&decoded)?;
     }
     let mut params = Params::new();
-    for (name, value) in form_urlencoded::parse(req.uri().query()?.as_bytes()) {
+    for (name, value) in form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes()) {
         if !known.contains(&name.as_ref()) || value.contains('\u{fffd}') {
             return None;
         }

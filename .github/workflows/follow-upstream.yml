@@ -76,7 +76,7 @@ jobs:
         run: |
           jq -e --arg version "$VERSION" '
             keys == ["modules", "upstreamVersion"] and .upstreamVersion == $version
-            and (.modules | all(IN("ui-static", "fs-list", "fs-directory-stat", "fs-search", "git-read")))
+            and (.modules | all(IN("ui-static", "fs-list", "fs-directory-stat", "fs-search", "fs-read", "git-read", "git-refs", "git-range")))
           ' new/compat.json
           jq -r --slurpfile new new/compat.json '.modules - $new[0].modules | join(", ")' compat.json > dropped
           cp new/compat.json compat.json

@@ -12,6 +12,9 @@ the routes ported so far and forwards the rest, including WebSockets and event s
 | `ui-static` | `/` and `/assets/*` |
 | `fs-list`, `fs-directory-stat` | `GET /api/fs/list`, `GET /api/fs/directory-stat` |
 | `fs-search` | `GET /api/fs/search` |
+| `fs-read` | `GET /api/fs/read`, `GET /api/fs/stat` |
+| `git-refs` | `GET /api/git/` `branches`, `remotes`, `remote-url`, `current-identity`, `global-identity`, `has-local-identity`, `worktree-type`, `check`, `stashes` |
+| `git-range` | `GET /api/git/` `range-diff`, `range-files` |
 | `git-read` | `GET /api/git/` `log`, `commit-files`, `commit-diff`, `commit-file-diff`, `toplevel`, `primary-root` |
 
 This covers local requests from a browser, with or without a UI password. The original server

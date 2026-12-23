@@ -618,6 +618,308 @@ fn module_git_read_uses_the_same_git() {
 }
 
 #[test]
+fn module_fs_read() {
+    let gateway = Gateway::start("read", &[]);
+    let project = sample_project(&gateway.home);
+    let write = |name: &str, bytes: &[u8]| std::fs::write(project.join(name), bytes).unwrap();
+    write("utf8.txt", "\u{feff}ğüş 🦀\r\nson".as_bytes());
+    write("latin.txt", b"caf\xe9");
+    write("blob.bin", b"\0\x01\xff\xfe");
+    write("page.html", b"<script>alert(1)</script>");
+    let secret = gateway.home.join("disarida.txt");
+    std::fs::write(&secret, "x").unwrap();
+    std::os::unix::fs::symlink(&secret, project.join("kacis")).unwrap();
+    let alias = gateway.home.join("takma");
+    std::os::unix::fs::symlink(&project, &alias).unwrap();
+    let whole = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let file = std::fs::File::options()
+        .write(true)
+        .open(project.join("a.txt"))
+        .unwrap();
+    file.set_modified(whole).unwrap();
+
+    let dir = encode(&project);
+    for route in ["read", "stat"] {
+        let target =
+            |file: &Path, rest: &str| format!("/api/fs/{route}?path={}{rest}", encode(file));
+        let inside = format!("&directory={dir}");
+        for name in [
+            "a.txt",
+            "utf8.txt",
+            "page.html",
+            "emoji 🦀.rs",
+            "Zeta/file-3",
+            "link-file",
+            "kacis",
+        ] {
+            gateway.native(&target(&project.join(name), &inside));
+        }
+        gateway.native(&target(
+            &alias.join("a.txt"),
+            &format!("&directory={}", encode(&alias)),
+        ));
+        gateway.native(&target(
+            &project.join("a.txt"),
+            &format!("&directory={}", encode(&alias)),
+        ));
+        gateway.native(&target(&secret, "&allowOutsideWorkspace=true"));
+
+        // Outside the project, not a file, missing, no project, remote or unusual.
+        let sibling = PathBuf::from(format!("{}-komsu", project.display()));
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("a.txt"), "x").unwrap();
+        for refused in [
+            target(&secret, &inside),
+            target(&sibling.join("a.txt"), &inside),
+            target(&project.join("../disarida.txt"), &inside),
+            target(&project.join("Zeta"), &inside),
+            target(&project.join("yok"), &inside),
+            target(&project.join("yok"), &format!("{inside}&optional=true")),
+            target(&project.join("link-broken"), &inside),
+            target(&project.join("a.txt"), ""),
+            target(&project.join("a.txt"), "&directory=/spaces/x"),
+            target(
+                &project.join("a.txt"),
+                &format!("{inside}&outsideFileGrant=x"),
+            ),
+            target(&secret, &format!("{inside}&allowOutsideWorkspace=false")),
+        ] {
+            gateway.forwarded("GET", &refused, &[], "");
+        }
+
+        // The header names the project first, whatever the query says.
+        let plain = target(&project.join("a.txt"), &inside);
+        let home = gateway.home.to_str().unwrap();
+        let answer = gateway.same("GET", &plain, &[("x-opencode-directory", home)], "");
+        assert!(answer.is_native());
+        let header = dir.replace('+', "%20");
+        let encoded = [
+            ("x-opencode-directory", header.as_str()),
+            ("x-opencode-directory-encoding", "uri"),
+        ];
+        let answer = gateway.same("GET", &target(&project.join("a.txt"), ""), &encoded, "");
+        assert!(answer.is_native());
+        let other = sibling.to_str().unwrap().replace('ş', "s");
+        gateway.forwarded("GET", &plain, &[("x-opencode-directory", &other)], "");
+    }
+    // Other encodings are recognized by the original server only.
+    for name in ["latin.txt", "blob.bin"] {
+        let target = format!(
+            "/api/fs/read?path={}&directory={dir}",
+            encode(&project.join(name))
+        );
+        gateway.forwarded("GET", &target, &[], "");
+    }
+}
+
+#[test]
+fn module_git_refs() {
+    let gateway = Gateway::start("refs", &[]);
+    let project = gateway.home.join("depo ş");
+    std::fs::create_dir_all(project.join("alt")).unwrap();
+    let dir = encode(&project);
+    let outside = encode(&gateway.home);
+    let ask = |route: &str, directory: &str| format!("/api/git/{route}?directory={directory}");
+
+    // No global settings, then a name only, then both.
+    let config = gateway.home.join(".gitconfig");
+    gateway.native("/api/git/global-identity");
+    std::fs::write(&config, "[user]\nname = Genel Ş\n").unwrap();
+    gateway.native("/api/git/global-identity");
+    std::fs::write(&config, "[user]\nname = Genel Ş\nemail = g@example.com\n").unwrap();
+    gateway.native("/api/git/global-identity");
+
+    git(&project, &["init", "-q"]);
+    gateway.native(&ask("check", &dir));
+    gateway.native(&ask("remotes", &dir));
+    gateway.native(&ask("branches", &dir));
+    gateway.native(&ask("stashes", &dir));
+    gateway.forwarded("GET", &ask("remote-url", &dir), &[], "");
+    std::fs::write(project.join("a.txt"), "1\n").unwrap();
+    git(&project, &["add", "-A"]);
+    git(&project, &["commit", "-q", "-m", "ilk  iki boşluk"]);
+    for branch in ["özellik/ş", "ağaç"] {
+        git(&project, &["branch", branch]);
+    }
+    let tree = gateway.home.join("ek-agac");
+    git(
+        &project,
+        &["worktree", "add", "-q", tree.to_str().unwrap(), "ağaç"],
+    );
+    let github = "https://github.com/a/b.git";
+    git(&project, &["remote", "add", "origin", github]);
+    git(
+        &project,
+        &["remote", "add", "ayna", "git@example.com:a/b.git"],
+    );
+    git(
+        &project,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    );
+    git(&project, &["update-ref", "refs/remotes/origin/x/y", "HEAD"]);
+    git(
+        &project,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+
+    let sub = encode(&project.join("alt"));
+    let tree_dir = encode(&tree);
+    let all = [
+        "check",
+        "branches",
+        "remotes",
+        "remote-url",
+        "current-identity",
+        "has-local-identity",
+        "worktree-type",
+        "stashes",
+    ];
+    for directory in [&dir, &sub, &tree_dir] {
+        for route in all {
+            gateway.native(&ask(route, directory));
+        }
+    }
+    gateway.native(&format!("{}&remote=ayna", ask("remote-url", &dir)));
+    gateway.forwarded(
+        "GET",
+        &format!("{}&remote=yok", ask("remote-url", &dir)),
+        &[],
+        "",
+    );
+    gateway.forwarded(
+        "GET",
+        &format!("{}&remote=-v", ask("remote-url", &dir)),
+        &[],
+        "",
+    );
+
+    git(&project, &["config", "user.name", "Yerel"]);
+    gateway.native(&ask("current-identity", &dir));
+    gateway.native(&ask("has-local-identity", &dir));
+    git(&project, &["config", "user.email", "y@example.com"]);
+    gateway.native(&ask("current-identity", &dir));
+    gateway.native(&ask("has-local-identity", &dir));
+    git(
+        &project,
+        &["config", "--add", "user.email", "z@example.com"],
+    );
+    gateway.forwarded("GET", &ask("current-identity", &dir), &[], "");
+
+    // The age of a stash is shown in words, so give it one that does not change.
+    for text in ["2\n", "3\n"] {
+        std::fs::write(project.join("a.txt"), text).unwrap();
+        let output = Command::new("git")
+            .args([
+                "-c",
+                "user.name=a",
+                "-c",
+                "user.email=b",
+                "stash",
+                "push",
+                "-m",
+                "sakla ş",
+            ])
+            .current_dir(&project)
+            .env("GIT_COMMITTER_DATE", "2020-01-02T03:04:05Z")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        gateway.native(&ask("stashes", &dir));
+    }
+
+    // A password in an address must be hidden, so the original server answers.
+    let secret = "https://ali:gizli-parola@example.com/a/b.git";
+    git(&project, &["remote", "add", "gizli", secret]);
+    for target in [
+        ask("remotes", &dir),
+        format!("{}&remote=gizli", ask("remote-url", &dir)),
+    ] {
+        let answer = gateway.forwarded("GET", &target, &[], "");
+        assert!(!answer.text().contains("gizli-parola"));
+    }
+
+    git(&project, &["checkout", "-q", "--detach"]);
+    gateway.forwarded("GET", &ask("branches", &dir), &[], "");
+    git(&project, &["checkout", "-q", "main"]);
+    git(&project, &["branch", "2024"]);
+    gateway.forwarded("GET", &ask("branches", &dir), &[], "");
+    for route in ["check", "branches", "remotes", "worktree-type", "stashes"] {
+        gateway.forwarded("GET", &ask(route, &outside), &[], "");
+    }
+    gateway.forwarded("GET", "/api/git/branches", &[], "");
+    // A home folder that is a repository does not count as one.
+    git(&gateway.home, &["init", "-q"]);
+    gateway.forwarded("GET", &ask("check", &outside), &[], "");
+}
+
+#[test]
+fn module_git_range() {
+    let gateway = Gateway::start("range", &[]);
+    let project = gateway.home.join("depo");
+    std::fs::create_dir_all(project.join("alt")).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(project.join(name), text).unwrap();
+    git(&project, &["init", "-q"]);
+    let long: String = (0..40).map(|line| format!("satır {line}\n")).collect();
+    write("uzun.txt", &long);
+    write("a ş.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    write("sil.txt", "x\n");
+    git(&project, &["add", "-A"]);
+    git(&project, &["commit", "-q", "-m", "ilk"]);
+    let first = git(&project, &["rev-parse", "HEAD"]);
+    git(&project, &["checkout", "-q", "-b", "dal/ş"]);
+    git(&project, &["mv", "uzun.txt", "alt/yeni.txt"]);
+    git(&project, &["rm", "-q", "sil.txt"]);
+    write("a ş.txt", "1\n2\n3\n4\nBEŞ\n6\n7\n8\n9\n");
+    write("ek", "e\n");
+    git(&project, &["add", "-A"]);
+    git(&project, &["commit", "-q", "-m", "iki"]);
+
+    let dir = encode(&project);
+    let branch = encode(Path::new("dal/ş"));
+    for route in ["range-diff", "range-files"] {
+        for (base, head) in [
+            ("main", &branch),
+            (&branch, &"main".into()),
+            (&first, &branch),
+        ] {
+            let query = format!("directory={dir}&base={base}&head={head}");
+            gateway.native(&format!("/api/git/{route}?{query}"));
+            gateway.native(&format!(
+                "/api/git/{route}?{query}&includeWorkingTree=false"
+            ));
+            gateway.forwarded(
+                "GET",
+                &format!("/api/git/{route}?{query}&includeWorkingTree=true"),
+                &[],
+                "",
+            );
+        }
+        for query in [
+            "base=yok&head=main",
+            "base=--output%3Dx&head=main",
+            "base=main..main&head=main",
+            "base=main",
+        ] {
+            let target = format!("/api/git/{route}?directory={dir}&{query}");
+            gateway.forwarded("GET", &target, &[], "");
+        }
+    }
+    let query = format!("directory={dir}&base=main&head={branch}");
+    gateway.native(&format!("/api/git/range-diff?{query}&context=0"));
+    gateway.native(&format!("/api/git/range-diff?{query}&context=20"));
+    gateway.forwarded(
+        "GET",
+        &format!("/api/git/range-diff?{query}&path=ek"),
+        &[],
+        "",
+    );
+}
+
+#[test]
 fn refusals_survive() {
     let gateway = Gateway::start("refuse", &[]);
     let list = format!("/api/fs/list?path={}", encode(&gateway.home));
@@ -667,7 +969,11 @@ fn with_a_password() {
 
     let search = format!("/api/fs/search?query=x&directory={}", encode(&gateway.home));
     let log = format!("/api/git/log?directory={}", encode(&gateway.home));
-    for target in [&search, &log] {
+    let read = format!(
+        "/api/fs/read?allowOutsideWorkspace=true&path={}",
+        encode(&gateway.home.join("data/settings.json"))
+    );
+    for target in [&search, &log, &read, &"/api/git/global-identity".into()] {
         assert_eq!(gateway.forwarded("GET", target, &[], "").status, 401);
     }
 

@@ -5,6 +5,9 @@
     "fs-list",
     "fs-directory-stat",
     "fs-search",
-    "git-read"
+    "fs-read",
+    "git-read",
+    "git-refs",
+    "git-range"
   ]
 }
