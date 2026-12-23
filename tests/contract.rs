@@ -590,6 +590,33 @@ fn module_git_read() {
     gateway.forwarded("GET", &format!("/api/git/log?directory={dir}"), &[], "");
 }
 
+/// The original server puts the login shell's `PATH` first. With another `git` at the front
+/// of this process' own `PATH`, both must still pick the same one.
+#[test]
+fn module_git_read_uses_the_same_git() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = std::env::temp_dir().join(format!("openchamber-rust-bin-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let real = std::env::split_paths(&path)
+        .map(|folder| folder.join("git"))
+        .find(|file| file.is_file())
+        .unwrap();
+    let script = format!("#!/bin/sh\n{} \"$@\" | sed s/konu/baska/\n", real.display());
+    std::fs::write(folder.join("git"), script).unwrap();
+    let executable = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(folder.join("git"), executable).unwrap();
+
+    let path = format!("{}:{path}", folder.display());
+    let gateway = Gateway::start("path", &[("PATH", &path)]);
+    let project = gateway.home.join("depo");
+    std::fs::create_dir_all(&project).unwrap();
+    git(&project, &["init", "-q"]);
+    git(&project, &["commit", "-q", "--allow-empty", "-m", "konu"]);
+    gateway.native(&format!("/api/git/log?directory={}", encode(&project)));
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn refusals_survive() {
     let gateway = Gateway::start("refuse", &[]);

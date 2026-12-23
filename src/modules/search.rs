@@ -5,6 +5,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -15,7 +16,7 @@ use hyper::{
 use serde::Serialize;
 
 use super::{git::plain_number, json, params, plain_path};
-use crate::proxy::Reply;
+use crate::{proxy::Reply, shell_env::ShellEnv};
 
 const DEADLINE: Duration = Duration::from_secs(30);
 const IGNORED_LIST_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -104,22 +105,32 @@ fn locale_compare(a: &str, b: &str, turkish: bool) -> Option<Ordering> {
     Some(primary.then(case))
 }
 
-/// The language the original server sorts in, if its ASCII order is known here.
-fn known_language() -> Option<String> {
-    let value = ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
-        .unwrap_or_default();
-    let language = value.split(['_', '.', '-', '@']).next()?.to_owned();
-    ["", "C", "POSIX", "en", "de", "fr", "it", "pt", "nl", "tr"]
-        .contains(&language.as_str())
-        .then_some(language)
+/// Whether names sort by Turkish rules; `None` for languages whose order is not known here.
+/// Looks at both environments, because the original server picks its language early.
+fn sorts_turkish(env: &ShellEnv) -> Option<bool> {
+    const NAMES: [&str; 3] = ["LC_ALL", "LC_MESSAGES", "LANG"];
+    const KNOWN: [&str; 9] = ["", "C", "POSIX", "en", "de", "fr", "it", "pt", "nl"];
+    let own = |name: &&str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let merged = |name: &&str| env.get(name).filter(|value| !value.is_empty());
+    let own = NAMES.iter().find_map(own).unwrap_or_default();
+    let merged = NAMES.iter().find_map(merged).unwrap_or_default();
+    let mut turkish = false;
+    for value in [own.as_str(), merged] {
+        let language = value.split(['_', '.', '-', '@']).next()?;
+        turkish |= language == "tr";
+        if language != "tr" && !KNOWN.contains(&language) {
+            return None;
+        }
+    }
+    Some(turkish)
 }
 
 /// What Git ignores below `root`; empty when it is no repository or Git takes too long.
-fn ignored_below(root: &Path) -> HashSet<Vec<u8>> {
+fn ignored_below(env: &ShellEnv, root: &Path) -> HashSet<Vec<u8>> {
     let run = || -> std::io::Result<Vec<u8>> {
-        let mut child = std::process::Command::new("git")
+        let mut child = env
+            .git()
+            .ok_or(std::io::ErrorKind::NotFound)?
             .arg("-C")
             .arg(root)
             .args([
@@ -157,7 +168,7 @@ fn ignored_below(root: &Path) -> HashSet<Vec<u8>> {
         .collect()
 }
 
-fn find(search: &Search) -> Option<Vec<Found>> {
+fn find(env: &ShellEnv, search: &Search) -> Option<Vec<Found>> {
     let started = Instant::now();
     let root = std::fs::canonicalize(&search.root).ok()?;
     if !root.is_dir() {
@@ -183,7 +194,7 @@ fn find(search: &Search) -> Option<Vec<Found>> {
         }
         let skip = if search.gitignore {
             if !ignored.contains_key(&repository) {
-                ignored.insert(repository.clone(), ignored_below(&repository));
+                ignored.insert(repository.clone(), ignored_below(env, &repository));
             }
             ignored.get(&repository)
         } else {
@@ -236,15 +247,15 @@ fn find(search: &Search) -> Option<Vec<Found>> {
 }
 
 /// Best first. `None` when a tie cannot be ordered the way the original server would.
-fn rank(mut found: Vec<Found>, language: Option<&str>) -> Option<Vec<Found>> {
+fn rank(mut found: Vec<Found>, turkish: Option<bool>) -> Option<Vec<Found>> {
     let mut unsure = false;
     found.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
             .then(a.length.cmp(&b.length))
             .then_with(|| {
-                language
-                    .and_then(|name| locale_compare(&a.relative, &b.relative, name == "tr"))
+                turkish
+                    .and_then(|turkish| locale_compare(&a.relative, &b.relative, turkish))
                     .unwrap_or_else(|| {
                         unsure = true;
                         a.relative.cmp(&b.relative)
@@ -254,7 +265,7 @@ fn rank(mut found: Vec<Found>, language: Option<&str>) -> Option<Vec<Found>> {
     (!unsure).then_some(found)
 }
 
-pub async fn search<B>(req: &Request<B>) -> Option<Reply> {
+pub async fn search<B>(req: &Request<B>, env: &Arc<ShellEnv>) -> Option<Reply> {
     if std::env::var_os("OPENCHAMBER_GIT_CHECK_IGNORE_TIMEOUT_MS").is_some() {
         return None;
     }
@@ -283,10 +294,11 @@ pub async fn search<B>(req: &Request<B>) -> Option<Reply> {
             .get("respectGitignore")
             .is_none_or(|value| value != "false"),
     };
+    let env = env.clone();
     let files = tokio::task::spawn_blocking(move || {
-        let mut found = find(&search)?;
+        let mut found = find(&env, &search)?;
         if !search.query.is_empty() {
-            found = rank(found, known_language().as_deref())?;
+            found = rank(found, sorts_turkish(&env))?;
         }
         found.truncate(search.limit);
         let files = found.into_iter().map(|file| {

@@ -1,14 +1,14 @@
 //! Read-only Git routes. Each runs the same `git` commands as the original server.
 //! A failing command, or output that is not UTF-8, leaves the request to it.
 
-use std::{collections::HashMap, path::PathBuf, process::Stdio};
+use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::Arc};
 
 use hyper::Request;
 use serde::Serialize;
 use serde_json::json;
 
 use super::{Params, json, params, plain_path};
-use crate::proxy::Reply;
+use crate::{proxy::Reply, shell_env::ShellEnv};
 
 /// The original server reads command output up to this size.
 const MAX_OUTPUT: usize = 20 * 1024 * 1024;
@@ -16,14 +16,15 @@ const MAX_OUTPUT: usize = 20 * 1024 * 1024;
 const DOCUMENTS: [&str; 6] = ["docx", "xlsx", "pptx", "odt", "ods", "odp"];
 
 pub struct Git {
+    env: Arc<ShellEnv>,
     /// Holds variables the user wants Git to run with; only the original server reads it.
     environment_file: PathBuf,
 }
 
 impl Git {
     /// `None` when a different Git program was chosen through the environment.
-    pub fn new() -> Option<Self> {
-        let chosen = |name| std::env::var(name).is_ok_and(|value: String| !value.trim().is_empty());
+    pub fn new(env: Arc<ShellEnv>) -> Option<Self> {
+        let chosen = |name| env.get(name).is_some_and(|value| !value.trim().is_empty());
         if chosen("GIT_BINARY") || chosen("OPENCHAMBER_GIT_BINARY") {
             return None;
         }
@@ -32,6 +33,7 @@ impl Git {
             _ => PathBuf::from(std::env::var_os("HOME")?).join(".config/openchamber"),
         };
         Some(Self {
+            env,
             environment_file: data.join("environment.json"),
         })
     }
@@ -41,13 +43,14 @@ impl Git {
         if tokio::fs::try_exists(&self.environment_file).await.ok()? {
             return None;
         }
+        let env = &*self.env;
         match req.uri().path() {
-            "/api/git/toplevel" => toplevel(req).await,
-            "/api/git/primary-root" => primary_root(req).await,
-            "/api/git/log" => log(req).await,
-            "/api/git/commit-files" => commit_files(req).await,
-            "/api/git/commit-diff" => commit_diff(req).await,
-            "/api/git/commit-file-diff" => commit_file_diff(req).await,
+            "/api/git/toplevel" => toplevel(env, req).await,
+            "/api/git/primary-root" => primary_root(env, req).await,
+            "/api/git/log" => log(env, req).await,
+            "/api/git/commit-files" => commit_files(env, req).await,
+            "/api/git/commit-diff" => commit_diff(env, req).await,
+            "/api/git/commit-file-diff" => commit_file_diff(env, req).await,
             _ => None,
         }
     }
@@ -68,8 +71,8 @@ pub fn is_ported(path: &str) -> bool {
     )
 }
 
-async fn git(directory: &str, args: &[&str]) -> Option<String> {
-    let mut command = tokio::process::Command::new("git");
+async fn git(env: &ShellEnv, directory: &str, args: &[&str]) -> Option<String> {
+    let mut command = tokio::process::Command::from(env.git()?);
     command
         .args(args)
         .current_dir(directory)
@@ -114,14 +117,15 @@ fn printed_folder(line: &str) -> Option<&str> {
     (line.starts_with('/') && line.trim() == line && !line.contains('\\')).then_some(line)
 }
 
-async fn root_of(directory: &str) -> Option<String> {
-    let output = git(directory, &["rev-parse", "--show-toplevel"]).await?;
+async fn root_of(env: &ShellEnv, directory: &str) -> Option<String> {
+    let output = git(env, directory, &["rev-parse", "--show-toplevel"]).await?;
     printed_folder(output.strip_suffix('\n')?).map(str::to_owned)
 }
 
-async fn toplevel<B>(req: &Request<B>) -> Option<Reply> {
+async fn toplevel<B>(env: &ShellEnv, req: &Request<B>) -> Option<Reply> {
     let params = params(req, &["directory"])?;
     let output = git(
+        env,
         directory(&params)?,
         &["rev-parse", "--show-toplevel", "--show-prefix"],
     )
@@ -133,9 +137,14 @@ async fn toplevel<B>(req: &Request<B>) -> Option<Reply> {
     json(req, &json!({ "root": root, "prefix": prefix }))
 }
 
-async fn primary_root<B>(req: &Request<B>) -> Option<Reply> {
+async fn primary_root<B>(env: &ShellEnv, req: &Request<B>) -> Option<Reply> {
     let params = params(req, &["directory"])?;
-    let output = git(directory(&params)?, &["rev-parse", "--absolute-git-dir"]).await?;
+    let output = git(
+        env,
+        directory(&params)?,
+        &["rev-parse", "--absolute-git-dir"],
+    )
+    .await?;
     let folder = printed_folder(output.strip_suffix('\n')?)?;
     let root = match folder.strip_suffix("/.git") {
         Some(root) => root,
@@ -223,14 +232,14 @@ fn parse_log(output: &str) -> Option<Vec<Commit>> {
     Some(commits)
 }
 
-async fn log<B>(req: &Request<B>) -> Option<Reply> {
+async fn log<B>(env: &ShellEnv, req: &Request<B>) -> Option<Reply> {
     let params = params(req, &["directory", "maxCount", "all"])?;
     let count = match params.get("maxCount") {
         Some(value) => plain_number(value).filter(|count| *count > 0)?,
         None => 50,
     };
     let count = format!("--max-count={count}");
-    let root = root_of(directory(&params)?).await?;
+    let root = root_of(env, directory(&params)?).await?;
     let all = params.get("all").is_some_and(|value| value == "true");
     let output = if all {
         let args = [
@@ -242,9 +251,9 @@ async fn log<B>(req: &Request<B>) -> Option<Reply> {
             LOG_FORMAT_ALL,
             "--shortstat",
         ];
-        git(&root, &args).await?
+        git(env, &root, &args).await?
     } else {
-        git(&root, &["log", &count, LOG_FORMAT, "--shortstat"]).await?
+        git(env, &root, &["log", &count, LOG_FORMAT, "--shortstat"]).await?
     };
     let commits = parse_log(&output)?;
     json(
@@ -260,10 +269,10 @@ pub fn plain_number(value: &str) -> Option<u32> {
 }
 
 /// The repository root and the full commit id.
-async fn commit_in(directory: &str, hash: &str) -> Option<(String, String)> {
+async fn commit_in(env: &ShellEnv, directory: &str, hash: &str) -> Option<(String, String)> {
     let revision = format!("{hash}^{{commit}}");
     let verify = ["rev-parse", "--verify", "--end-of-options", &revision];
-    let (root, commit) = tokio::join!(root_of(directory), git(directory, &verify));
+    let (root, commit) = tokio::join!(root_of(env, directory), git(env, directory, &verify));
     Some((root?, commit?.trim().to_owned()))
 }
 
@@ -338,20 +347,20 @@ fn parse_files<'a>(numstat: &'a str, names: &'a str) -> Option<Vec<CommitFile<'a
     Some(files)
 }
 
-async fn commit_files<B>(req: &Request<B>) -> Option<Reply> {
+async fn commit_files<B>(env: &ShellEnv, req: &Request<B>) -> Option<Reply> {
     let params = params(req, &["directory", "hash"])?;
     let hash = params.get("hash").filter(|hash| is_hash(hash, 64))?;
-    let (root, commit) = commit_in(directory(&params)?, hash).await?;
+    let (root, commit) = commit_in(env, directory(&params)?, hash).await?;
     let (numstat, names) = (
         show(&commit, &["--numstat", "-z", "--"]),
         show(&commit, &["--name-status", "-z", "--"]),
     );
-    let (numstat, names) = tokio::join!(git(&root, &numstat), git(&root, &names));
+    let (numstat, names) = tokio::join!(git(env, &root, &numstat), git(env, &root, &names));
     let (numstat, names) = (numstat?, names?);
     json(req, &json!({ "files": parse_files(&numstat, &names)? }))
 }
 
-async fn commit_diff<B>(req: &Request<B>) -> Option<Reply> {
+async fn commit_diff<B>(env: &ShellEnv, req: &Request<B>) -> Option<Reply> {
     let params = params(
         req,
         &["directory", "hash", "path", "previousPath", "context"],
@@ -371,7 +380,7 @@ async fn commit_diff<B>(req: &Request<B>) -> Option<Reply> {
             paths.push(format!(":(literal){path}"));
         }
     }
-    let (root, commit) = commit_in(directory(&params)?, hash).await?;
+    let (root, commit) = commit_in(env, directory(&params)?, hash).await?;
     let context = format!("-U{context}");
     let mut args = show(
         &commit,
@@ -385,10 +394,10 @@ async fn commit_diff<B>(req: &Request<B>) -> Option<Reply> {
         ],
     );
     args.extend(paths.iter().map(String::as_str));
-    json(req, &json!({ "diff": git(&root, &args).await? }))
+    json(req, &json!({ "diff": git(env, &root, &args).await? }))
 }
 
-async fn commit_file_diff<B>(req: &Request<B>) -> Option<Reply> {
+async fn commit_file_diff<B>(env: &ShellEnv, req: &Request<B>) -> Option<Reply> {
     let params = params(
         req,
         &["directory", "hash", "path", "previousPath", "binary"],
@@ -401,10 +410,10 @@ async fn commit_file_diff<B>(req: &Request<B>) -> Option<Reply> {
     {
         return None;
     }
-    let root = root_of(directory(&params)?).await?;
+    let root = root_of(env, directory(&params)?).await?;
     let (before, after) = (format!("{hash}^:{path}"), format!("{hash}:{path}"));
     let (before, after) = (["show", before.as_str()], ["show", after.as_str()]);
-    let (original, modified) = tokio::join!(git(&root, &before), git(&root, &after));
+    let (original, modified) = tokio::join!(git(env, &root, &before), git(env, &root, &after));
     // One side is missing for added and deleted files. A failure for any other reason
     // looks the same, so the original server confirms those.
     let (original, modified) = (original?, modified?);

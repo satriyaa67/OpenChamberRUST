@@ -9,6 +9,7 @@ mod ui_static;
 use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
+    sync::Arc,
 };
 
 use base64::Engine;
@@ -21,6 +22,7 @@ use sha1::{Digest, Sha1};
 use crate::{
     Error, gate,
     proxy::{Proxy, Reply, empty, full},
+    shell_env::ShellEnv,
 };
 
 #[derive(serde::Deserialize)]
@@ -33,6 +35,7 @@ struct Compat {
 pub struct Modules {
     enabled: HashSet<String>,
     ui: ui_static::UiStatic,
+    env: Arc<ShellEnv>,
     git: Option<git::Git>,
     common_headers: HeaderMap,
 }
@@ -86,13 +89,15 @@ impl Modules {
         {
             enabled.remove("ui-static");
         }
-        let git = git::Git::new();
+        let env = Arc::new(ShellEnv::load().await);
+        let git = git::Git::new(env.clone());
         if git.is_none() {
             enabled.remove("git-read");
         }
         Ok(Self {
             enabled,
             ui: ui_static::UiStatic::new(dist),
+            env,
             git,
             common_headers,
         })
@@ -130,7 +135,7 @@ impl Modules {
                 if !gate::is_authorized(proxy, req.headers()).await {
                     return None;
                 }
-                search::search(req).await?
+                search::search(req, &self.env).await?
             }
             _ if path.starts_with("/api/git/") && on("git-read") => {
                 if !git::is_ported(path) || !gate::is_authorized(proxy, req.headers()).await {

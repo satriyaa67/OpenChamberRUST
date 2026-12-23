@@ -4,6 +4,7 @@
 mod gate;
 mod modules;
 mod proxy;
+mod shell_env;
 mod upstream;
 
 use std::{net::SocketAddr, sync::Arc};
