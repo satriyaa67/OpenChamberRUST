@@ -9,7 +9,7 @@ mod upstream;
 
 use std::{net::SocketAddr, sync::Arc};
 
-use hyper::{Request, body::Incoming, server::conn::http1, service::service_fn};
+use hyper::{Request, StatusCode, body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 
@@ -52,10 +52,22 @@ async fn handle(
     app: Arc<App>,
     req: Request<Incoming>,
 ) -> Result<proxy::Reply, std::convert::Infallible> {
+    if let Some(place) = app.modules.accept(&req) {
+        // A task of its own, so a change is finished even if the browser stops waiting.
+        let change = tokio::spawn(async move { app.modules.change(req, place, &app.proxy).await });
+        return Ok(finished(change).await);
+    }
     if let Some(reply) = app.modules.try_answer(&req, &app.proxy).await {
         return Ok(reply);
     }
     Ok(app.proxy.forward(req).await)
+}
+
+async fn finished(change: tokio::task::JoinHandle<proxy::Reply>) -> proxy::Reply {
+    change.await.unwrap_or_else(|error| {
+        eprintln!("a change failed: {error}");
+        proxy::error_reply(StatusCode::INTERNAL_SERVER_ERROR, "The change failed")
+    })
 }
 
 async fn shutdown_signal() {
@@ -125,6 +137,8 @@ async fn main() -> Result<(), Error> {
                 // Connection errors here are clients going away; there is nobody to answer.
                 let _ = http1::Builder::new()
                     .timer(TokioTimer::new())
+                    // The original server accepts more than the usual 100.
+                    .max_headers(1000)
                     .serve_connection(TokioIo::new(stream), service)
                     .with_upgrades()
                     .await;
