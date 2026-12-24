@@ -1,5 +1,5 @@
 {
-  "upstreamVersion": "2.11.2",
+  "upstreamVersion": "2.12.0",
   "modules": [
     "ui-static",
     "fs-list",
