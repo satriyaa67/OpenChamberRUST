@@ -1041,6 +1041,935 @@ fn refusals_survive() {
     gateway.forwarded("GET", &list, &[("X-Forwarded-For", "203.0.113.7")], "");
 }
 
+/// The same small project every time, with all file times in the past.
+fn reset(project: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if project.exists() {
+        // Folders that a test closed cannot be removed.
+        let _ = Command::new("chmod")
+            .args(["-R", "u+rwx"])
+            .arg(project)
+            .status();
+        std::fs::remove_dir_all(project).unwrap();
+    }
+    std::fs::create_dir_all(project.join("dolu/iç/boş")).unwrap();
+    std::fs::create_dir_all(project.join("dış")).unwrap();
+    let files: [(&str, &[u8]); 9] = [
+        ("a.txt", b"bir\niki\n"),
+        ("ğ ü+&.txt", "ş".as_bytes()),
+        ("bom.txt", b"\xef\xbb\xbfbir"),
+        ("latin.txt", b"caf\xe9 ol\xe9 "),
+        ("bilinmeyen.bin", b"\x00\xff\xfe\x01"),
+        ("salt-okunur.txt", b"sabit"),
+        ("betik.sh", b"#!/bin/sh\n"),
+        ("dolu/x", b"x"),
+        ("dolu/iç/y", b"y"),
+    ];
+    let past = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    for (name, content) in files {
+        std::fs::write(project.join(name), content).unwrap();
+        let file = std::fs::File::options()
+            .write(true)
+            .open(project.join(name))
+            .unwrap();
+        file.set_modified(past).unwrap();
+    }
+    for (name, mode) in [("salt-okunur.txt", 0o444), ("betik.sh", 0o751)] {
+        std::fs::set_permissions(project.join(name), PermissionsExt::from_mode(mode)).unwrap();
+    }
+    std::fs::hard_link(project.join("a.txt"), project.join("ikiz.txt")).unwrap();
+    for (target, name) in [
+        ("a.txt", "link-file"),
+        ("dolu", "link-folder"),
+        ("yok", "link-broken"),
+    ] {
+        std::os::unix::fs::symlink(target, project.join(name)).unwrap();
+    }
+    // A folder of its own, so that nothing left from another run can hide an escape.
+    let outside = project.with_file_name("dışarı");
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(outside, project.join("link-out")).unwrap();
+}
+
+/// Names, kinds, modes, contents, link targets, link counts and whether files were touched.
+fn disk(folder: &Path) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut entries = Vec::new();
+    let mut names: Vec<PathBuf> = match std::fs::read_dir(folder) {
+        Ok(items) => items.map(|item| item.unwrap().path()).collect(),
+        Err(error) => return vec![format!("{}: {:?}", folder.display(), error.kind())],
+    };
+    names.sort();
+    for path in names {
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        let detail = if meta.is_symlink() {
+            format!("-> {}", std::fs::read_link(&path).unwrap().display())
+        } else if meta.is_file() {
+            let content = std::fs::read(&path).map(|bytes| bytes.escape_ascii().to_string());
+            format!(
+                "{} {} {content:?}",
+                meta.nlink(),
+                meta.mtime() == 1_000_000_000
+            )
+        } else {
+            String::new()
+        };
+        entries.push(format!("{} {:o} {detail}", path.display(), meta.mode()));
+        if meta.is_dir() {
+            entries.extend(disk(&path));
+        }
+    }
+    entries
+}
+
+/// Makes the same change with each server on a fresh project; answers and disks must match.
+fn change(
+    gateway: &Gateway,
+    project: &Path,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+    prepare: &dyn Fn(),
+) -> Answer {
+    let run = |port: u16| {
+        reset(project);
+        prepare();
+        // The session cookie is named after the port.
+        let headers: Vec<(&str, String)> = headers
+            .iter()
+            .map(|(name, value)| {
+                (
+                    *name,
+                    value.replace(&gateway.port.to_string(), &port.to_string()),
+                )
+            })
+            .collect();
+        let headers: Vec<_> = headers
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        let answer = send(port, "POST", target, &headers, body);
+        (
+            answer,
+            disk(project),
+            disk(&project.with_file_name("dışarı")),
+        )
+    };
+    let (original, expected, _) = run(gateway.upstream_port);
+    let (ours, found, outside) = run(gateway.port);
+    assert_eq!(outside, Vec::<String>::new(), "{target} {body}");
+    let label = format!("{target} {}", body.chars().take(200).collect::<String>());
+    assert_eq!(
+        original.status,
+        ours.status,
+        "{label}: {} / {}",
+        original.text(),
+        ours.text()
+    );
+    if original.text().contains(".upload-") {
+        // The message names a temporary file, which has another name each time.
+        let start = |answer: &Answer| answer.text().split(".upload-").next().unwrap().to_owned();
+        assert_eq!(start(&original), start(&ours), "{label}");
+    } else {
+        assert_eq!(original.text(), ours.text(), "{label}");
+        assert_eq!(
+            original.compared_headers(),
+            ours.compared_headers(),
+            "{label}"
+        );
+    }
+    assert_eq!(expected, found, "{label}");
+    ours
+}
+
+const JSON: (&str, &str) = ("Content-Type", "application/json");
+const BYTES: (&str, &str) = ("Content-Type", "application/octet-stream");
+
+/// Sends `{fields}` with `@` standing for the project folder. The status says whether it
+/// should succeed; `native` whether Rust should have done it.
+fn change_json(gateway: &Gateway, project: &Path, route: &str, fields: &str, native: bool) -> u16 {
+    let target = format!("/api/fs/{route}?directory={}", encode(project));
+    let body = fields.replace('@', project.to_str().unwrap());
+    let answer = change(gateway, project, &target, &[JSON], &body, &|| {});
+    assert_eq!(
+        answer.is_native(),
+        native,
+        "{route} {fields}: {}",
+        answer.text()
+    );
+    if native {
+        assert_eq!(answer.status, 200, "{route} {fields}: {}", answer.text());
+    }
+    answer.status
+}
+
+#[test]
+fn module_fs_write() {
+    let gateway = Gateway::start("write", &[]);
+    let project = gateway.home.join("proje ş");
+    let write = |fields: &str, native| change_json(&gateway, &project, "write", fields, native);
+    for fields in [
+        r#"{"path":"@/a.txt","content":"kısa"}"#,
+        r#"{"path":"@/a.txt","content":"daha uzun bir metin\nikinci satır 🦀\n"}"#,
+        r#"{"path":"@/a.txt","content":""}"#,
+        r#"{"path":"@/a.txt","content":"bir\niki\n"}"#,
+        r#"{"path":"@/a.txt/","content":"\u0000\ud83e\udd80"}"#,
+        r#"{"path":"@/ğ ü+&.txt","content":"x","encoding":"utf-8"}"#,
+        r#"{"path":"@/betik.sh","content":"x"}"#,
+        r#"{"path":"@/bom.txt","content":"bir"}"#,
+        r#"{"path":"@/bom.txt","content":"iki"}"#,
+        r#"{"path":"@/bom.txt","content":"\ufeffiki"}"#,
+        r#"{"path":"@/yeni.txt","content":"yeni"}"#,
+        r#"{"path":"@/yeni.txt","content":"\ufeffyeni","encoding":"utf-8"}"#,
+        r#"{"path":"@/yeni/iç/dosya.txt","content":"yeni"}"#,
+        r#"{"path":"@/a.txt","content":"ilk","content":"son"}"#,
+    ] {
+        write(fields, true);
+    }
+    for (status, fields) in [
+        (200, r#"{"path":"@/latin.txt","content":"café"}"#),
+        (422, r#"{"path":"@/latin.txt","content":"ş"}"#),
+        (422, r#"{"path":"@/bilinmeyen.bin","content":"x"}"#),
+        (
+            200,
+            r#"{"path":"@/yeni.txt","content":"é","encoding":"windows-1252"}"#,
+        ),
+        (200, r#"{"path":"@/link-file","content":"bağdan"}"#),
+        (200, r#"{"path":"@/link-folder/x","content":"bağdan"}"#),
+        (403, r#"{"path":"@/link-broken","content":"x"}"#),
+        (
+            403,
+            r#"{"path":"@/link-out/openchamber-rust-must-not-exist","content":"x"}"#,
+        ),
+        (403, r#"{"path":"@/salt-okunur.txt","content":"x"}"#),
+        (500, r#"{"path":"@/dolu","content":"x"}"#),
+        (500, r#"{"path":"@/a.txt/x","content":"x"}"#),
+        (400, r#"{"path":"@/../dışarı.txt","content":"x"}"#),
+        (400, r#"{"path":"/dışarı.txt","content":"x"}"#),
+        (400, r#"{"path":"@","content":""}"#),
+        (400, r#"{"path":"@/a.txt"}"#),
+        (400, r#"{"path":"","content":"x"}"#),
+        (400, r#"{"path":["@/a.txt"],"content":"x"}"#),
+        (200, r#"{"path":"@/a.txt","content":"x","fazla":1}"#),
+        (200, r#"{"path":"@/a.txt","content":"\ud800"}"#),
+        (400, r#"{"path":"@/a.txt","content":"x""#),
+    ] {
+        let found = write(fields, false);
+        // Refusals of the project folder itself differ between a folder and a file.
+        if !fields.contains(r#""@""#) {
+            assert_eq!(found, status, "{fields}");
+        }
+    }
+
+    let create = |fields: &str, native| change_json(&gateway, &project, "create", fields, native);
+    create(r#"{"path":"@/yeni.txt"}"#, true);
+    create(r#"{"path":"@/yeni/iç/dosya"}"#, true);
+    for (status, fields) in [
+        (409, r#"{"path":"@/a.txt"}"#),
+        (409, r#"{"path":"@/dolu"}"#),
+        (409, r#"{"path":"@/link-broken"}"#),
+        (200, r#"{"path":"@/link-folder/yeni"}"#),
+        (
+            403,
+            r#"{"path":"@/link-out/openchamber-rust-must-not-exist"}"#,
+        ),
+        (400, r#"{"path":"/tmp/openchamber-rust-must-not-exist"}"#),
+    ] {
+        assert_eq!(create(fields, false), status, "{fields}");
+    }
+
+    // The project can be named in a header, as the interface does. Links lead elsewhere.
+    let body = format!(r#"{{"path":{:?},"content":"x"}}"#, project.join("a.txt"));
+    let named = format!(
+        "/{}",
+        project.to_str().unwrap()[1..]
+            .replace(' ', "%20")
+            .replace('ş', "%C5%9F")
+    );
+    let headers = [
+        JSON,
+        ("x-opencode-directory", &named),
+        ("x-opencode-directory-encoding", "uri"),
+    ];
+    assert!(change(&gateway, &project, "/api/fs/write", &headers, &body, &|| {}).is_native());
+    let none = change(&gateway, &project, "/api/fs/write", &[JSON], &body, &|| {});
+    assert!(!none.is_native());
+    let alias = gateway.home.join("takma");
+    std::os::unix::fs::symlink(&project, &alias).unwrap();
+    let target = format!("/api/fs/write?directory={}", encode(&alias));
+    assert!(!change(&gateway, &project, &target, &[JSON], &body, &|| {}).is_native());
+
+    // Only the page itself may change files.
+    let target = format!("/api/fs/write?directory={}", encode(&project));
+    let own = format!("http://localhost:{}", gateway.port);
+    reset(&project);
+    let headers = [JSON, ("Origin", &own), ("Sec-Fetch-Site", "same-origin")];
+    let answer = send(gateway.port, "POST", &target, &headers, &body);
+    assert_eq!(
+        (answer.status, answer.is_native()),
+        (200, true),
+        "{}",
+        answer.text()
+    );
+    for foreign in [
+        [
+            ("Origin", "http://evil.example"),
+            ("Sec-Fetch-Site", "cross-site"),
+        ],
+        [("Origin", "null"), ("Sec-Fetch-Site", "same-origin")],
+        [("Origin", ""), ("Sec-Fetch-Site", "same-site")],
+        [
+            ("Origin", "http://evil.example"),
+            ("Connection", "close, origin"),
+        ],
+        [("Origin", "http://localhost:1"), ("X-A", "b")],
+        [("Sec-Fetch-Site", "cross-site"), ("X-A", "b")],
+    ] {
+        let headers = [JSON, foreign[0], foreign[1]];
+        reset(&project);
+        let before = disk(&project);
+        let answer = send(gateway.port, "POST", &target, &headers, &body);
+        assert_eq!(
+            (answer.status, answer.is_native()),
+            (403, false),
+            "{foreign:?}"
+        );
+        assert_eq!(disk(&project), before, "{foreign:?}");
+    }
+    let plain = change(
+        &gateway,
+        &project,
+        &target,
+        &[("Content-Type", "text/plain")],
+        &body,
+        &|| {},
+    );
+    assert_eq!((plain.status, plain.is_native()), (400, false));
+
+    // Saves by both servers at once never mix two texts.
+    reset(&project);
+    let texts: Vec<String> = (0..24)
+        .map(|n| format!("{n:02}").repeat(200_000 - n * 7_000))
+        .collect();
+    std::thread::scope(|scope| {
+        for (n, text) in texts.iter().enumerate() {
+            let extra = if n % 3 == 0 { r#","fazla":1"# } else { "" };
+            let body = format!(
+                r#"{{"path":{:?},"content":"{text}"{extra}}}"#,
+                project.join("a.txt")
+            );
+            let target = &target;
+            let port = gateway.port;
+            scope.spawn(move || assert_eq!(send(port, "POST", target, &[JSON], &body).status, 200));
+        }
+    });
+    let last = std::fs::read_to_string(project.join("a.txt")).unwrap();
+    assert!(texts.contains(&last), "{} bytes", last.len());
+}
+
+#[test]
+fn module_fs_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let gateway = Gateway::start("change", &[]);
+    let project = gateway.home.join("proje ş");
+    for (route, native, status, fields) in [
+        ("mkdir", true, 200, r#"{"path":"@/yeni"}"#),
+        ("mkdir", true, 200, r#"{"path":"@/yeni/iç/en iç/"}"#),
+        ("mkdir", true, 200, r#"{"path":"@/dolu"}"#),
+        ("mkdir", false, 200, r#"{"path":"@"}"#),
+        ("mkdir", false, 500, r#"{"path":"@/a.txt"}"#),
+        ("mkdir", false, 200, r#"{"path":"@/link-folder/yeni"}"#),
+        (
+            "mkdir",
+            false,
+            403,
+            r#"{"path":"@/link-out/openchamber-rust-must-not-exist"}"#,
+        ),
+        (
+            "mkdir",
+            false,
+            403,
+            r#"{"path":"@/yeni","allowOutsideWorkspace":true}"#,
+        ),
+        (
+            "mkdir",
+            false,
+            400,
+            r#"{"path":"/openchamber-rust-must-not-exist"}"#,
+        ),
+        (
+            "rename",
+            true,
+            200,
+            r#"{"oldPath":"@/a.txt","newPath":"@/b.txt"}"#,
+        ),
+        (
+            "rename",
+            true,
+            200,
+            r#"{"oldPath":"@/a.txt","newPath":"@/dolu/iç/a.txt"}"#,
+        ),
+        (
+            "rename",
+            true,
+            200,
+            r#"{"oldPath":"@/a.txt","newPath":"@/a.txt"}"#,
+        ),
+        (
+            "rename",
+            true,
+            200,
+            r#"{"oldPath":"@/a.txt","newPath":"@/A.TXT"}"#,
+        ),
+        (
+            "rename",
+            true,
+            200,
+            r#"{"oldPath":"@/a.txt","newPath":"@/ikiz.txt"}"#,
+        ),
+        (
+            "rename",
+            true,
+            200,
+            r#"{"oldPath":"@/dolu","newPath":"@/dolu2"}"#,
+        ),
+        (
+            "rename",
+            true,
+            200,
+            r#"{"oldPath":"@/link-broken","newPath":"@/link2"}"#,
+        ),
+        (
+            "rename",
+            true,
+            200,
+            r#"{"oldPath":"@/link-folder","newPath":"@/dış/link"}"#,
+        ),
+        (
+            "rename",
+            false,
+            409,
+            r#"{"oldPath":"@/a.txt","newPath":"@/betik.sh"}"#,
+        ),
+        (
+            "rename",
+            false,
+            409,
+            r#"{"oldPath":"@/dolu","newPath":"@/dış"}"#,
+        ),
+        (
+            "rename",
+            false,
+            409,
+            r#"{"oldPath":"@/betik.sh","newPath":"@/link-file"}"#,
+        ),
+        (
+            "rename",
+            false,
+            400,
+            r#"{"oldPath":"@/dolu","newPath":"@/dolu/iç/dolu"}"#,
+        ),
+        (
+            "rename",
+            false,
+            404,
+            r#"{"oldPath":"@/yok","newPath":"@/b"}"#,
+        ),
+        (
+            "rename",
+            false,
+            404,
+            r#"{"oldPath":"@/a.txt","newPath":"@/yok/b"}"#,
+        ),
+        (
+            "rename",
+            false,
+            400,
+            r#"{"oldPath":"@/a.txt","newPath":"@/../b"}"#,
+        ),
+        (
+            "rename",
+            false,
+            403,
+            r#"{"oldPath":"@/a.txt","newPath":"@/link-out/openchamber-rust-must-not-exist"}"#,
+        ),
+        ("delete", true, 200, r#"{"path":"@/a.txt"}"#),
+        ("delete", true, 200, r#"{"path":"@/salt-okunur.txt"}"#),
+        ("delete", false, 200, r#"{"path":"@/dolu"}"#),
+        ("delete", false, 200, r#"{"path":"@/dolu/iç/"}"#),
+        ("delete", true, 200, r#"{"path":"@/dolu/iç/boş"}"#),
+        ("delete", true, 200, r#"{"path":"@/dış/"}"#),
+        ("delete", true, 200, r#"{"path":"@/link-file"}"#),
+        ("delete", true, 200, r#"{"path":"@/link-folder"}"#),
+        ("delete", true, 200, r#"{"path":"@/link-out"}"#),
+        ("delete", true, 200, r#"{"path":"@/link-broken"}"#),
+        ("delete", true, 200, r#"{"path":"@/yok"}"#),
+        ("delete", true, 200, r#"{"path":"@/yok/hiç"}"#),
+        ("delete", false, 200, r#"{"path":"@/link-folder/iç"}"#),
+        ("delete", false, 400, r#"{"path":"@/.."}"#),
+        (
+            "delete",
+            false,
+            400,
+            r#"{"path":"/openchamber-rust-does-not-exist"}"#,
+        ),
+        ("delete", false, 400, r#"{"path":""}"#),
+        ("delete", false, 400, r#"{}"#),
+    ] {
+        let found = change_json(&gateway, &project, route, fields, native);
+        assert_eq!(found, status, "{route} {fields}");
+    }
+
+    // Protected folders keep their content, and so does the folder that holds them.
+    let target = format!("/api/fs/delete?directory={}", encode(&project));
+    let mode = |name: &str, mode: u32| {
+        std::fs::set_permissions(project.join(name), PermissionsExt::from_mode(mode)).unwrap()
+    };
+    for (closed, name) in [
+        ("dolu", "dolu/iç"),
+        ("dolu", "dolu/x"),
+        ("dolu", "dolu"),
+        ("dolu/iç", "dolu"),
+        ("dolu/iç", "dolu/iç/boş"),
+        ("dolu/iç/boş", "dolu/iç/boş"),
+    ] {
+        for bits in [0o555, 0o000] {
+            let body = format!(r#"{{"path":{:?}}}"#, project.join(name));
+            change(&gateway, &project, &target, &[JSON], &body, &|| {
+                mode(closed, bits)
+            });
+        }
+    }
+    let body = format!(r#"{{"path":{:?}}}"#, project.join("dolu/iç"));
+    let answer = change(&gateway, &project, &target, &[JSON], &body, &|| {
+        mode("dolu", 0o555)
+    });
+    assert_eq!(answer.status, 403);
+    assert!(project.join("dolu/iç/y").exists());
+
+    // Other methods, and a project folder reached through a link, are not for Rust.
+    gateway.forwarded("GET", &target, &[JSON], "");
+    let alias = gateway.home.join("takma");
+    std::os::unix::fs::symlink(&project, &alias).unwrap();
+    let target = format!("/api/fs/delete?directory={}", encode(&alias));
+    let body = format!(r#"{{"path":{:?}}}"#, alias.join("a.txt"));
+    let answer = change(&gateway, &project, &target, &[JSON], &body, &|| {});
+    assert_eq!((answer.status, answer.is_native()), (200, false));
+}
+
+/// Starts a request without waiting for its answer.
+fn start(port: u16, target: &str, extra: &str, body: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let head = format!(
+        "POST {target} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\
+         Content-Type: application/json\r\n{extra}Content-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all((head + body).as_bytes()).unwrap();
+    stream
+}
+
+/// Sends a body that has no length of its own.
+fn send_raw_body(port: u16, target: &str, headers: &[(&str, &str)], body: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut head =
+        format!("POST {target} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        head += &format!("{name}: {value}\r\n");
+    }
+    stream.write_all((head + "\r\n" + body).as_bytes()).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    reply
+}
+
+#[test]
+fn module_fs_write_keeps_the_order() {
+    let gateway = Gateway::start("order", &[]);
+    let project = gateway.home.join("proje ş");
+    reset(&project);
+    let target = format!("/api/fs/write?directory={}", encode(&project));
+    let file = project.join("a.txt");
+    let body = |text: &str, rest: &str| format!(r#"{{"path":{file:?},"content":"{text}"{rest}}}"#);
+    let large = "A".repeat(4_000_000);
+    let huge = "A".repeat(17_000_000);
+    let last = "B".repeat(3_000);
+    // Large first saves by Rust, by the original and beyond Rust's limit; then a small one.
+    for (text, rest, extra, rounds) in [
+        (&large, "", "", 12),
+        (&large, r#","fazla":1"#, "", 6),
+        (&large, "", "X-Forwarded-For: 1.2.3.4\r\n", 6),
+        (&huge, "", "", 3),
+    ] {
+        for round in 0..rounds {
+            let mut first = start(gateway.port, &target, extra, &body(text, rest));
+            let answer = send(gateway.port, "POST", &target, &[JSON], &body(&last, ""));
+            assert_eq!(answer.status, 200, "{}", answer.text());
+            let mut reply = String::new();
+            first.read_to_string(&mut reply).unwrap();
+            assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+            let found = std::fs::read_to_string(&file).unwrap();
+            assert!(
+                found == last,
+                "round {round} {rest}{extra}: {} bytes",
+                found.len()
+            );
+        }
+    }
+
+    // The later save is one that Rust leaves to the original without reading it.
+    for round in 0..12 {
+        let mut first = start(gateway.port, &target, "", &body(&large, ""));
+        let headers = [
+            JSON,
+            ("X-Forwarded-For", "1.2.3.4"),
+            ("Transfer-Encoding", "chunked"),
+        ];
+        let text = body(&last, "");
+        let chunked = format!("{:x}\r\n{text}\r\n0\r\n\r\n", text.len());
+        let answer = send_raw_body(gateway.port, &target, &headers, &chunked);
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        first.read_to_string(&mut String::new()).unwrap();
+        let found = std::fs::read_to_string(&file).unwrap();
+        assert!(found == last, "round {round}: {} bytes", found.len());
+    }
+
+    // A browser that stops waiting does not lose its save.
+    for round in 0..20 {
+        let stream = start(
+            gateway.port,
+            &target,
+            "",
+            &body(&format!("tur {round}"), ""),
+        );
+        std::thread::sleep(Duration::from_millis(3));
+        drop(stream);
+        let saved = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            std::fs::read_to_string(&file).unwrap() == format!("tur {round}")
+        });
+        assert!(saved, "round {round}");
+    }
+}
+
+#[test]
+fn settings_leave_changes_to_the_original() {
+    let env = [
+        ("OPENCHAMBER_ALLOW_DEV_ORIGINS", "1"),
+        ("OPENCHAMBER_FS_UPLOAD_MAX_BYTES", "4"),
+    ];
+    for (index, setting) in env.iter().enumerate() {
+        let gateway = Gateway::start(&format!("setting-{index}"), &[*setting]);
+        let project = gateway.home.join("proje");
+        let dir = encode(&project);
+        let path = encode(&project.join("yeni"));
+        let target = format!("/api/fs/upload?path={path}&directory={dir}");
+        let answer = change(&gateway, &project, &target, &[BYTES], "12345", &|| {});
+        assert_eq!(
+            (answer.status, answer.is_native()),
+            ([200, 413][index], false)
+        );
+    }
+}
+
+#[test]
+fn module_fs_upload() {
+    let gateway = Gateway::start("upload", &[]);
+    let project = gateway.home.join("proje ş");
+    let dir = encode(&project);
+    let at = |name: &str| encode(&project.join(name));
+    let long = "u".repeat(230);
+    for (native, status, name, rest) in [
+        (true, 200, "yeni.bin", ""),
+        (true, 200, "dolu/iç/yeni ş.bin", "&overwrite=false"),
+        (true, 200, "a.txt", "&overwrite=true"),
+        (true, 200, "betik.sh", "&overwrite=true"),
+        (true, 200, "salt-okunur.txt", "&overwrite=true"),
+        (true, 200, "yeni.bin", "&overwrite=true"),
+        (false, 409, "a.txt", ""),
+        (false, 200, "link-file", "&overwrite=true"),
+        (false, 200, "link-folder/yeni", ""),
+        (false, 409, "link-broken", ""),
+        (false, 403, "link-out/openchamber-rust-must-not-exist", ""),
+        (false, 400, "dolu", "&overwrite=true"),
+        (false, 404, "yok/yeni", ""),
+        (false, 400, "../yeni", ""),
+        (false, 500, long.as_str(), ""),
+    ] {
+        let target = format!("/api/fs/upload?path={}&directory={dir}{rest}", at(name));
+        let answer = change(
+            &gateway,
+            &project,
+            &target,
+            &[BYTES],
+            "içerik\0\u{1}",
+            &|| {},
+        );
+        let found = (answer.status, answer.is_native());
+        assert_eq!(found, (status, native), "{name}{rest}: {}", answer.text());
+    }
+    let target = format!("/api/fs/upload?path={}&directory={dir}", at("yeni.bin"));
+    let answer = change(&gateway, &project, &target, &[JSON], "{}", &|| {});
+    assert_eq!((answer.status, answer.is_native()), (415, false));
+    let empty = [BYTES, ("Content-Length", "0")];
+    assert!(change(&gateway, &project, &target, &empty, "", &|| {}).is_native());
+
+    // Too large to hold in memory, but not too large to upload.
+    let large = "x".repeat(17 * 1024 * 1024);
+    reset(&project);
+    let answer = send(gateway.port, "POST", &target, &[BYTES], &large);
+    assert_eq!((answer.status, answer.is_native()), (200, false));
+    assert_eq!(
+        std::fs::metadata(project.join("yeni.bin")).unwrap().len(),
+        large.len() as u64
+    );
+
+    // An upload that breaks off leaves nothing behind.
+    reset(&project);
+    let before = disk(&project);
+    let mut stream = TcpStream::connect(("127.0.0.1", gateway.port)).unwrap();
+    let head = format!(
+        "POST {target} HTTP/1.1\r\nHost: localhost:{}\r\nContent-Type: application/octet-stream\r\nContent-Length: 1000\r\n\r\nyarım",
+        gateway.port
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    drop(stream);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(disk(&project), before);
+
+    // Of many uploads to one new name, exactly one wins.
+    let wins: Vec<u16> = std::thread::scope(|scope| {
+        let tasks: Vec<_> = (0..6)
+            .map(|n| {
+                let (target, port) = (&target, gateway.port);
+                scope.spawn(move || {
+                    send(
+                        port,
+                        "POST",
+                        target,
+                        &[BYTES],
+                        &n.to_string().repeat(2_000_000),
+                    )
+                    .status
+                })
+            })
+            .collect();
+        tasks.into_iter().map(|task| task.join().unwrap()).collect()
+    });
+    assert_eq!(
+        wins.iter().filter(|status| **status == 200).count(),
+        1,
+        "{wins:?}"
+    );
+    assert_eq!(
+        wins.iter().filter(|status| **status == 409).count(),
+        5,
+        "{wins:?}"
+    );
+    let names = std::fs::read_dir(&project).unwrap();
+    assert!(
+        names
+            .flatten()
+            .all(|item| !item.file_name().to_string_lossy().contains(".upload-"))
+    );
+}
+
+#[test]
+fn module_git_stage() {
+    let gateway = Gateway::start("stage", &[]);
+    let project = gateway.home.join("proje ş");
+    let prepare = || {
+        reset(&project);
+        git(&project, &["init", "-q"]);
+        git(&project, &["config", "user.name", "Deneme"]);
+        git(&project, &["config", "user.email", "deneme@example.com"]);
+        git(&project, &["add", "-A"]);
+        git(&project, &["commit", "-q", "-m", "ilk"]);
+        let write = |name: &str, text: &str| std::fs::write(project.join(name), text).unwrap();
+        write("a.txt", "değişti\n");
+        write("ğ ü+&.txt", "değişti\n");
+        write("betik.sh", "hazır\n");
+        write("yeni.txt", "yeni\n");
+        write("*.txt", "yıldız\n");
+        write(":(top)x", "iki nokta\n");
+        write("hazır-yeni.txt", "x");
+        write(".gitignore", "gizli\n");
+        write("gizli", "x");
+        std::fs::create_dir(project.join("klasör")).unwrap();
+        write("klasör/z", "z");
+        std::fs::remove_file(project.join("bom.txt")).unwrap();
+        std::fs::remove_file(project.join("latin.txt")).unwrap();
+        std::fs::remove_file(project.join("link-broken")).unwrap();
+        git(&project, &["add", "betik.sh", "hazır-yeni.txt"]);
+        git(&project, &["rm", "-q", "--cached", "latin.txt"]);
+    };
+    let state = || {
+        let list = git(&project, &["ls-files", "--stage"]);
+        let status = git(
+            &project,
+            &["status", "--porcelain", "--untracked-files=all"],
+        );
+        format!(
+            "{list}\n{status}\n{}",
+            project.join(".git/index.lock").exists()
+        )
+    };
+    let check = |folder: &Path, route: &str, body: &str, native: bool| {
+        let target = format!("/api/git/{route}?directory={}", encode(folder));
+        let run = |port| {
+            prepare();
+            let answer = send(port, "POST", &target, &[JSON], body);
+            (answer, state())
+        };
+        let (original, expected) = run(gateway.upstream_port);
+        let (ours, found) = run(gateway.port);
+        let label = format!("{route} {body}");
+        assert_eq!(
+            original.status,
+            ours.status,
+            "{label}: {} / {}",
+            original.text(),
+            ours.text()
+        );
+        assert_eq!(original.text(), ours.text(), "{label}");
+        assert_eq!(
+            original.compared_headers(),
+            ours.compared_headers(),
+            "{label}"
+        );
+        assert_eq!(expected, found, "{label}");
+        assert_eq!(ours.is_native(), native, "{label}: {}", ours.text());
+        assert!(!native || ours.status == 200, "{label}: {}", ours.text());
+    };
+    for (route, native, body) in [
+        ("stage", true, r#"{"path":"a.txt"}"#),
+        (
+            "stage",
+            true,
+            r#"{"paths":["a.txt","ğ ü+&.txt","yeni.txt","a.txt"]}"#,
+        ),
+        ("stage", true, r#"{"path":"*.txt"}"#),
+        ("stage", true, r#"{"path":":(top)x"}"#),
+        ("stage", true, r#"{"path":"bom.txt"}"#),
+        ("stage", true, r#"{"path":"link-broken"}"#),
+        ("stage", true, r#"{"paths":["klasör/z","bom.txt"]}"#),
+        ("stage", true, r#"{"path":"betik.sh"}"#),
+        ("stage", false, r#"{"path":"klasör"}"#),
+        ("stage", false, r#"{"path":"klasör/"}"#),
+        ("stage", false, r#"{"path":"gizli"}"#),
+        ("stage", false, r#"{"path":"yok"}"#),
+        ("stage", false, r#"{"paths":["a.txt","yok"]}"#),
+        ("stage", false, r#"{"path":"../a.txt"}"#),
+        ("stage", false, r#"{"path":"link-folder/x"}"#),
+        ("stage", false, r#"{"paths":[]}"#),
+        ("stage", false, r#"{"paths":["a.txt",1]}"#),
+        ("stage", false, r#"{"path":"a.txt","fazla":1}"#),
+        ("unstage", true, r#"{"path":"betik.sh"}"#),
+        ("unstage", true, r#"{"path":"hazır-yeni.txt"}"#),
+        ("unstage", true, r#"{"path":"latin.txt"}"#),
+        (
+            "unstage",
+            true,
+            r#"{"paths":["betik.sh","hazır-yeni.txt","latin.txt","a.txt"]}"#,
+        ),
+        ("unstage", false, r#"{"path":"yeni.txt"}"#),
+        ("unstage", false, r#"{"path":"yok"}"#),
+    ] {
+        check(&project, route, body, native);
+    }
+    check(&project.join("dolu"), "stage", r#"{"path":"a.txt"}"#, false);
+
+    // Another program holds the index: refused, and nothing is left behind.
+    let target = format!("/api/git/stage?directory={}", encode(&project));
+    prepare();
+    std::fs::write(project.join(".git/index.lock"), "").unwrap();
+    let answer = send(
+        gateway.port,
+        "POST",
+        &target,
+        &[JSON],
+        r#"{"path":"a.txt"}"#,
+    );
+    assert_eq!((answer.status, answer.is_native()), (500, false));
+    std::fs::remove_file(project.join(".git/index.lock")).unwrap();
+
+    // A commit takes files out of the index for a while. Staging waits until it is done.
+    prepare();
+    let hook = project.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\ntouch .git/in-hook\nsleep 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::thread::scope(|scope| {
+        let (port, commit) = (gateway.port, target.replace("/stage", "/commit"));
+        scope.spawn(move || {
+            let body = r#"{"message":"bekleyen","files":["betik.sh"]}"#;
+            let answer = send(port, "POST", &commit, &[JSON], body);
+            assert_eq!(answer.status, 200, "{}", answer.text());
+        });
+        for _ in 0..200 {
+            if project.join(".git/in-hook").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(git(&project, &["log", "-1", "--format=%s"]).trim(), "ilk");
+        let answer = send(port, "POST", &target, &[JSON], r#"{"path":"a.txt"}"#);
+        assert_eq!((answer.status, answer.is_native()), (200, true));
+        assert_eq!(
+            git(&project, &["log", "-1", "--format=%s"]).trim(),
+            "bekleyen"
+        );
+    });
+    let staged = git(&project, &["diff", "--cached", "--name-only"]);
+    assert!(staged.contains("a.txt"), "{staged}");
+
+    // Staging while the original server commits other files loses neither.
+    prepare();
+    for n in 0..24 {
+        std::fs::write(project.join(format!("s{n}")), "x").unwrap();
+        std::fs::write(project.join(format!("c{n}")), "x").unwrap();
+    }
+    git(&project, &["add", "c0", "c1", "c2", "c3", "c4", "c5"]);
+    std::thread::scope(|scope| {
+        for n in 0..24 {
+            let (target, port) = (&target, gateway.port);
+            scope.spawn(move || {
+                let body = format!(r#"{{"path":"s{n}"}}"#);
+                let answer = send(port, "POST", target, &[JSON], &body);
+                assert_eq!(
+                    (answer.status, answer.is_native()),
+                    (200, true),
+                    "{}",
+                    answer.text()
+                );
+            });
+        }
+        let port = gateway.port;
+        let commit = target.replace("/stage", "/commit");
+        scope.spawn(move || {
+            for n in 0..6 {
+                let body = format!(r#"{{"message":"c{n}","files":["c{n}"]}}"#);
+                let answer = send(port, "POST", &commit, &[JSON], &body);
+                assert_eq!(answer.status, 200, "{}", answer.text());
+            }
+        });
+    });
+    let staged = git(&project, &["diff", "--cached", "--name-only"]);
+    let staged: Vec<&str> = staged.lines().collect();
+    for n in 0..24 {
+        assert!(
+            staged.contains(&format!("s{n}").as_str()),
+            "s{n} was lost: {staged:?}"
+        );
+    }
+    let log = git(&project, &["log", "--format=%s", "--name-only"]);
+    assert!(
+        (0..6).all(|n| log.contains(&format!("c{n}\n\nc{n}"))),
+        "{log}"
+    );
+}
+
 /// Every route that Rust answers, on data that exists, so only the sign-in can refuse it.
 /// A module that is switched off still has to refuse, but need not answer in Rust.
 #[test]
@@ -1128,6 +2057,101 @@ fn with_a_password() {
             (401, false),
             "{target}"
         );
+    }
+
+    // Changes: nothing happens without the sign-in.
+    let project = gateway.home.join("proje");
+    let dir = encode(&project);
+    let at = |name: &str| project.join(name).to_str().unwrap().to_owned();
+    for (module, route, body) in [
+        (
+            "fs-write",
+            "write",
+            format!(r#"{{"path":"{}","content":"x"}}"#, at("a.txt")),
+        ),
+        (
+            "fs-write",
+            "create",
+            format!(r#"{{"path":"{}"}}"#, at("yeni")),
+        ),
+        (
+            "fs-change",
+            "mkdir",
+            format!(r#"{{"path":"{}"}}"#, at("yeni")),
+        ),
+        (
+            "fs-change",
+            "rename",
+            format!(r#"{{"oldPath":"{}","newPath":"{}"}}"#, at("a.txt"), at("b")),
+        ),
+        (
+            "fs-change",
+            "delete",
+            format!(r#"{{"path":"{}"}}"#, at("a.txt")),
+        ),
+        ("fs-upload", "upload", "x".into()),
+    ] {
+        let (kind, target) = if route == "upload" {
+            let path = encode(&project.join("yeni"));
+            (BYTES, format!("/api/fs/upload?path={path}&directory={dir}"))
+        } else {
+            (JSON, format!("/api/fs/{route}?directory={dir}"))
+        };
+        reset(&project);
+        let before = disk(&project);
+        for headers in [&[kind][..], &[kind, ("Cookie", &forged)]] {
+            let refused = send(gateway.port, "POST", &target, headers, &body);
+            assert_eq!(
+                (refused.status, refused.is_native()),
+                (401, false),
+                "{route}"
+            );
+            assert_eq!(disk(&project), before, "{route}");
+        }
+        let headers = [kind, ("Cookie", cookie)];
+        let answer = change(&gateway, &project, &target, &headers, &body, &|| {});
+        let enabled = compat.contains(&format!("\"{module}\""));
+        assert_eq!(
+            (answer.status, answer.is_native()),
+            (200, enabled),
+            "{route}"
+        );
+    }
+
+    reset(&project);
+    git(&project, &["init", "-q"]);
+    git(&project, &["add", "betik.sh"]);
+    git(&project, &["commit", "-qm", "ilk"]);
+    std::fs::write(project.join("betik.sh"), "yeni").unwrap();
+    git(&project, &["add", "betik.sh"]);
+    for (route, file) in [("stage", "a.txt"), ("unstage", "betik.sh")] {
+        let staged = || git(&project, &["ls-files", "--stage"]);
+        let target = format!("/api/git/{route}?directory={dir}");
+        let body = format!(r#"{{"path":"{file}"}}"#);
+        let before = staged();
+        for headers in [&[JSON][..], &[JSON, ("Cookie", &forged)]] {
+            let refused = send(gateway.port, "POST", &target, headers, &body);
+            assert_eq!(
+                (refused.status, refused.is_native()),
+                (401, false),
+                "{route}"
+            );
+            assert_eq!(staged(), before, "{route}");
+        }
+        let answer = send(
+            gateway.port,
+            "POST",
+            &target,
+            &[JSON, ("Cookie", cookie)],
+            &body,
+        );
+        let enabled = compat.contains("\"git-stage\"");
+        assert_eq!(
+            (answer.status, answer.is_native()),
+            (200, enabled),
+            "{route}"
+        );
+        assert_ne!(staged(), before, "{route}");
     }
 }
 

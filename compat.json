@@ -6,8 +6,12 @@
     "fs-directory-stat",
     "fs-search",
     "fs-read",
+    "fs-write",
+    "fs-change",
+    "fs-upload",
     "git-read",
     "git-refs",
-    "git-range"
+    "git-range",
+    "git-stage"
   ]
 }

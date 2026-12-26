@@ -2,9 +2,12 @@
 //! plain success, and the original server then produces the answer, errors included.
 
 mod fs;
+mod fs_change;
 mod fs_read;
 mod git;
 mod git_refs;
+mod git_stage;
+mod saves;
 mod search;
 mod ui_static;
 
@@ -15,15 +18,18 @@ use std::{
 };
 
 use base64::Engine;
+use http_body_util::BodyExt;
 use hyper::{
-    Request, Response, StatusCode,
+    Method, Request, Response, StatusCode,
+    body::Incoming,
     header::{self, HeaderMap, HeaderName, HeaderValue},
 };
 use sha1::{Digest, Sha1};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::{
     Error, gate,
-    proxy::{Proxy, Reply, empty, full},
+    proxy::{Proxy, Reply, empty, error_reply, full},
     shell_env::ShellEnv,
 };
 
@@ -39,6 +45,8 @@ pub struct Modules {
     ui: ui_static::UiStatic,
     env: Arc<ShellEnv>,
     git: Option<git::Git>,
+    turns: fs_change::Turns,
+    saves: saves::Saves,
     common_headers: HeaderMap,
 }
 
@@ -91,10 +99,20 @@ impl Modules {
         {
             enabled.remove("ui-static");
         }
+        // The original server then adds headers for pages of other local servers.
+        let is_on = |name| std::env::var_os(name).is_some_and(|value| value == "1");
+        if is_on("OPENCHAMBER_ELECTRON_DEV") || is_on("OPENCHAMBER_ALLOW_DEV_ORIGINS") {
+            for name in ["fs-write", "fs-change", "fs-upload", "git-stage"] {
+                enabled.remove(name);
+            }
+        }
+        if std::env::var_os("OPENCHAMBER_FS_UPLOAD_MAX_BYTES").is_some() {
+            enabled.remove("fs-upload");
+        }
         let env = Arc::new(ShellEnv::load().await);
         let git = git::Git::new(env.clone());
         if git.is_none() {
-            for name in ["git-read", "git-refs", "git-range"] {
+            for name in ["git-read", "git-refs", "git-range", "git-stage"] {
                 enabled.remove(name);
             }
         }
@@ -103,6 +121,8 @@ impl Modules {
             ui: ui_static::UiStatic::new(dist),
             env,
             git,
+            turns: fs_change::Turns::default(),
+            saves: saves::Saves::default(),
             common_headers,
         })
     }
@@ -138,13 +158,94 @@ impl Modules {
             _ if module == "ui-static" => self.ui.answer(req).await?,
             _ => self.git.as_ref()?.answer(req).await?,
         };
+        self.mark(&mut reply);
+        Some(reply)
+    }
+
+    /// Whether the request is a change that may be made in Rust, so its body is worth reading.
+    fn may_change<B>(&self, req: &Request<B>) -> bool {
+        let module = match req.uri().path() {
+            "/api/git/stage" | "/api/git/unstage" => Some("git-stage"),
+            path => fs_change::module_of(path),
+        };
+        module.is_some_and(|name| self.enabled.contains(name)) && gate::is_plain_local_post(req)
+    }
+
+    fn changes_index<B>(&self, req: &Request<B>) -> bool {
+        self.enabled.contains("git-stage") && git_stage::changes_index(req.uri().path())
+    }
+
+    /// Takes a change that is made here, or must not run at the same time as one made here.
+    /// Call it at once: it gives a save its place in the order.
+    pub fn accept<B>(&self, req: &Request<B>) -> Option<Option<saves::Place>> {
+        if req.method() != Method::POST {
+            return None;
+        }
+        let path = req.uri().path();
+        if self.enabled.contains("fs-write") && fs_change::module_of(path) == Some("fs-write") {
+            return Some(Some(self.saves.enter()));
+        }
+        (self.may_change(req) || self.changes_index(req)).then_some(None)
+    }
+
+    async fn repository_turn<B>(&self, req: &Request<B>) -> Option<OwnedMutexGuard<()>> {
+        let root = git_stage::repository(&self.env, req).await?;
+        Some(self.turns.wait(format!("repository {root}")).await)
+    }
+
+    /// Makes the change here or lets the original server make it, never both.
+    pub async fn change(
+        &self,
+        req: Request<Incoming>,
+        place: Option<saves::Place>,
+        proxy: &Proxy,
+    ) -> Reply {
+        let here = self.may_change(&req);
+        if !here && !(place.is_some() && gate::has_readable_body(&req)) {
+            if let Some(place) = &place {
+                place.wait(saves::File::Any).await;
+            }
+            let _turn = match self.changes_index(&req) {
+                true => self.repository_turn(&req).await,
+                false => None,
+            };
+            return proxy.forward(req).await;
+        }
+
+        let (parts, body) = req.into_parts();
+        let Ok(body) = body.collect().await else {
+            return error_reply(StatusCode::BAD_REQUEST, "Incomplete body");
+        };
+        let req = Request::from_parts(parts, body.to_bytes());
+        let is_first = match &place {
+            Some(place) => place.wait(saves::File::named_in(req.body())).await,
+            None => true,
+        };
+        let is_git = self.changes_index(&req);
+        let _turn = match is_git {
+            true => self.repository_turn(&req).await,
+            false => None,
+        };
+        if here && is_first && gate::is_authorized(proxy, req.headers()).await {
+            let reply = match &self.git {
+                Some(git) if is_git => git.change(&req).await,
+                _ => fs_change::answer(&req).await,
+            };
+            if let Some(mut reply) = reply {
+                self.mark(&mut reply);
+                return reply;
+            }
+        }
+        proxy.forward(req.map(full)).await
+    }
+
+    fn mark(&self, reply: &mut Reply) {
         for (name, value) in &self.common_headers {
             reply.headers_mut().insert(name.clone(), value.clone());
         }
         reply
             .headers_mut()
             .insert("x-openchamber-rust", HeaderValue::from_static("rust"));
-        Some(reply)
     }
 }
 
@@ -184,7 +285,8 @@ fn plain_path(value: &str) -> Option<&str> {
         path.strip_prefix(root)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     });
-    let clean = path.trim() == path && !path.contains(['\0', '\\']);
+    // JavaScript also trims the byte order mark.
+    let clean = path.trim() == path && !path.contains(['\0', '\\', '\u{feff}']);
     (plain && clean && !remote).then_some(path)
 }
 
@@ -304,6 +406,7 @@ mod tests {
             "/spaces/x/p",
             "/nodes/x",
             "/a\\b",
+            "/a\u{feff}",
         ] {
             assert_eq!(plain_path(path), None, "{path}");
         }

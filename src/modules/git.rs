@@ -3,11 +3,11 @@
 
 use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::Arc};
 
-use hyper::Request;
+use hyper::{Request, body::Bytes};
 use serde::Serialize;
 use serde_json::json;
 
-use super::{Params, git_refs as refs, json, params, plain_path};
+use super::{Params, git_refs as refs, git_stage, json, params, plain_path};
 use crate::{proxy::Reply, shell_env::ShellEnv};
 
 /// The original server reads command output up to this size.
@@ -38,11 +38,19 @@ impl Git {
         })
     }
 
+    pub async fn change(&self, req: &Request<Bytes>) -> Option<Reply> {
+        self.has_no_variables().await?;
+        git_stage::answer(&self.env, req).await
+    }
+
+    /// Anything but a clear "does not exist" means there may be variables to apply.
+    async fn has_no_variables(&self) -> Option<()> {
+        let exists = tokio::fs::try_exists(&self.environment_file).await.ok()?;
+        (!exists).then_some(())
+    }
+
     pub async fn answer<B>(&self, req: &Request<B>) -> Option<Reply> {
-        // Anything but a clear "does not exist" means there may be variables to apply.
-        if tokio::fs::try_exists(&self.environment_file).await.ok()? {
-            return None;
-        }
+        self.has_no_variables().await?;
         let env = &*self.env;
         match req.uri().path() {
             "/api/git/toplevel" => toplevel(env, req).await,
@@ -88,14 +96,33 @@ pub async fn git(env: &ShellEnv, directory: &str, args: &[&str]) -> Option<Strin
 
 /// The exit code and output.
 pub async fn run(env: &ShellEnv, directory: &str, args: &[&str]) -> Option<(i32, String)> {
+    let mut command = command(env, directory, args)?;
+    let output = command
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    if output.stdout.len() > MAX_OUTPUT {
+        return None;
+    }
+    Some((
+        output.status.code()?,
+        String::from_utf8(output.stdout).ok()?,
+    ))
+}
+
+/// Killed halfway, a command that changes something would leave its lock file behind, so
+/// this one runs to its end.
+pub fn command(env: &ShellEnv, directory: &str, args: &[&str]) -> Option<tokio::process::Command> {
     let mut command = tokio::process::Command::from(env.git()?);
     command
         .args(args)
         .current_dir(directory)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     for name in [
         "GIT_LITERAL_PATHSPECS",
         "GIT_GLOB_PATHSPECS",
@@ -104,14 +131,7 @@ pub async fn run(env: &ShellEnv, directory: &str, args: &[&str]) -> Option<(i32,
     ] {
         command.env_remove(name);
     }
-    let output = command.output().await.ok()?;
-    if output.stdout.len() > MAX_OUTPUT {
-        return None;
-    }
-    Some((
-        output.status.code()?,
-        String::from_utf8(output.stdout).ok()?,
-    ))
+    Some(command)
 }
 
 pub fn directory(params: &Params) -> Option<&str> {
@@ -123,7 +143,7 @@ fn is_hash(value: &str, longest: usize) -> bool {
 }
 
 /// A path below the repository root, written the way Git writes it.
-fn is_repo_path(value: &str) -> bool {
+pub fn is_repo_path(value: &str) -> bool {
     value.trim() == value
         && !value.contains(['\0', '\\'])
         && value

@@ -17,7 +17,7 @@ const MAX_SIZE: u64 = 64 * 1024 * 1024;
 const KNOWN: [&str; 4] = ["path", "directory", "optional", "allowOutsideWorkspace"];
 
 /// The project folder the request names. The header goes before the query.
-fn project<B>(req: &Request<B>, params: &Params) -> Option<PathBuf> {
+pub(super) fn project<B>(req: &Request<B>, params: &Params) -> Option<PathBuf> {
     let mut headers = req.headers().get_all("x-opencode-directory").iter();
     let named = match (headers.next(), headers.next()) {
         (Some(_), Some(_)) => return None,

@@ -89,7 +89,10 @@ impl Proxy {
         Ok(self.client.request(req).await?)
     }
 
-    pub async fn forward(&self, mut req: Request<Incoming>) -> Reply {
+    pub async fn forward<B>(&self, mut req: Request<B>) -> Reply
+    where
+        B: hyper::body::Body<Data = Bytes, Error = hyper::Error> + Send + Sync + 'static,
+    {
         let path = req
             .uri()
             .path_and_query()
@@ -104,7 +107,17 @@ impl Proxy {
         let (mut parts, body) = req.into_parts();
         parts.uri = uri;
         parts.version = Version::HTTP_11;
-        strip_hop_by_hop(&mut parts.headers);
+        // Headers that `Connection` names stay: without its `Origin`, the original server would
+        // accept a request it has to refuse.
+        for name in &HOP_BY_HOP {
+            parts.headers.remove(name);
+        }
+        // When the disk is full, the original server leaves an upload's connection unusable.
+        if parts.uri.path() == "/api/fs/upload" {
+            parts
+                .headers
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
         if let Some(protocol) = upgrade {
             parts.headers.insert(header::UPGRADE, protocol);
             parts
@@ -147,7 +160,7 @@ impl Proxy {
     }
 }
 
-fn error_reply(status: StatusCode, message: &str) -> Reply {
+pub fn error_reply(status: StatusCode, message: &str) -> Reply {
     let body = serde_json::json!({ "error": message }).to_string();
     let mut reply = Response::new(full(body));
     *reply.status_mut() = status;
